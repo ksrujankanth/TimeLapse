@@ -1,14 +1,13 @@
 package com.dan.timelapse.screens
 
-import android.content.Context
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import android.widget.PopupMenu
+import android.widget.Toast
+import androidx.appcompat.widget.PopupMenu
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.activityViewModels
-import androidx.lifecycle.lifecycleScope
 import com.dan.timelapse.MainActivity
 import com.dan.timelapse.MainViewModel
 import com.dan.timelapse.R
@@ -17,8 +16,6 @@ import com.dan.timelapse.framesinput.FramesInput
 import com.dan.timelapse.framesinput.ImagesFramesInput
 import com.google.android.material.slider.RangeSlider
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 class SourceFragment : Fragment() {
 
@@ -123,10 +120,10 @@ val selectedCount = endFrame - startFrame + 1
                 
                 if (isImageSequence) {
                     if (isPartial) {
-                        binding.textSelectionStatus.text = getString(R.string.status_preview_chunk_images, selectedCount)
+                        binding.textSelectionStatus.text = resources.getQuantityString(R.plurals.status_preview_chunk_images, selectedCount, selectedCount)
                         binding.textSelectionStatus.setTextColor(resources.getColor(R.color.colorWarning, null))
                     } else {
-                        binding.textSelectionStatus.text = getString(R.string.status_full_images, totalFrames)
+                        binding.textSelectionStatus.text = resources.getQuantityString(R.plurals.status_full_images, totalFrames, totalFrames)
                         binding.textSelectionStatus.setTextColor(resources.getColor(R.color.colorSuccess, null))
                     }
                 } else {
@@ -217,6 +214,10 @@ val selectedCount = endFrame - startFrame + 1
                 else -> false
             }
         }
+        popup.menu.findItem(R.id.menu_load_last)?.isEnabled =
+            model.hasSavedSession(requireContext())
+
+        popup.gravity = android.view.Gravity.END
         popup.show()
     }
 
@@ -245,6 +246,8 @@ val selectedCount = endFrame - startFrame + 1
                 else -> false
             }
         }
+
+        popup.gravity = android.view.Gravity.END
         popup.show()
     }
 
@@ -295,11 +298,27 @@ val selectedCount = endFrame - startFrame + 1
 
         if (isImageSequence) {
             val selectedCount = endFrame - startFrame + 1
-            binding.textSelectionStatus.text = "Duration: $selectedCount frames"
+            binding.textSelectionStatus.text = if (isPartial) {
+                resources.getQuantityString(R.plurals.status_preview_chunk_images, selectedCount, selectedCount)
+            } else {
+                resources.getQuantityString(R.plurals.status_full_images, safeMax, safeMax)
+            }
             binding.textSelectionStatus.setTextColor(resources.getColor(colorRes, null))
         } else {
-            val durationSec = ((endFrame - startFrame) / fps).toInt()
-            binding.textSelectionStatus.text = "Duration: ${formatTime(durationSec)}"
+            val startSec = ((startFrame - 1) / fps).coerceAtLeast(0)
+            val endSec = ((endFrame - 1) / fps).coerceAtLeast(0)
+            if (isPartial) {
+                val chunkTime = formatTime((endSec - startSec).coerceAtLeast(0))
+                binding.textSelectionStatus.text = getString(
+                    R.string.status_preview_chunk_video,
+                    formatTime(startSec),
+                    formatTime(endSec),
+                    chunkTime
+                )
+            } else {
+                binding.textSelectionStatus.text =
+                    getString(R.string.status_full_video, formatTime(endSec))
+            }
             binding.textSelectionStatus.setTextColor(resources.getColor(colorRes, null))
         }
     }
@@ -374,10 +393,10 @@ val selectedCount = endFrame - startFrame + 1
                 val selectedCount = finalEnd.toInt() - start.toInt() + 1
                 
                 if (isPartial) {
-                    binding.textSelectionStatus.text = getString(R.string.status_preview_chunk_images, selectedCount)
+                    binding.textSelectionStatus.text = resources.getQuantityString(R.plurals.status_preview_chunk_images, selectedCount, selectedCount)
                     binding.textSelectionStatus.setTextColor(resources.getColor(R.color.colorWarning, null))
                 } else {
-                    binding.textSelectionStatus.text = getString(R.string.status_full_images, frameCount.toInt())
+                    binding.textSelectionStatus.text = resources.getQuantityString(R.plurals.status_full_images, frameCount.toInt(), frameCount.toInt())
                     binding.textSelectionStatus.setTextColor(resources.getColor(R.color.colorSuccess, null))
                 }
             } else {
@@ -410,11 +429,11 @@ val selectedCount = endFrame - startFrame + 1
                 
                 // Color-coded status: Orange if partial (start > 1 or end < max), Green if full
                 val isPartial = (start > 1f) || (finalEnd < safeMaxFrame)
-                val fps = framesInput.fps.coerceAtLeast(1)
+                val sourceFps = framesInput.fps.coerceAtLeast(1)
                 
                 // Format time strings for status display
-                val startSec = ((start - 1) / fps).toInt()
-                val endSec = ((finalEnd - 1) / fps).toInt()
+                val startSec = ((start - 1) / sourceFps).toInt()
+                val endSec = ((finalEnd - 1) / sourceFps).toInt()
                 val startTimeStr = formatTime(startSec)
                 val endTimeStr = formatTime(endSec)
                 
@@ -425,7 +444,7 @@ val selectedCount = endFrame - startFrame + 1
                     binding.textSelectionStatus.setTextColor(resources.getColor(R.color.colorWarning, null))
                 } else {
                     // Calculate full video duration
-                    val fullSec = ((safeMaxFrame - 1) / fps).toInt()
+                    val fullSec = ((safeMaxFrame - 1) / sourceFps).toInt()
                     val fullTimeStr = formatTime(fullSec)
                     binding.textSelectionStatus.text = getString(R.string.status_full_video, fullTimeStr)
                     binding.textSelectionStatus.setTextColor(resources.getColor(R.color.colorSuccess, null))

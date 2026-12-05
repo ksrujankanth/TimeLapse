@@ -1,18 +1,39 @@
 <resources>
     <string name="app_name">TimeLapse</string>
+
+    <!-- Bottom navigation -->
+    <string name="nav_media">Media</string>
+    <string name="nav_adjust">Adjust</string>
+    <string name="nav_effects">Effects</string>
+    <string name="nav_save">Save</string>
+
+    <!-- Empty / loading states -->
+    <string name="empty_state_title">Start a timelapse</string>
+    <string name="empty_state_subtitle">Tap to add a video, photos, or a folder.</string>
+    <string name="loading_title">Preparing</string>
+    <string name="loading_preparing">Getting your media ready…</string>
+    <string name="status_original">Original</string>
+    <string name="media_canvas_desc">Media preview. Double tap to play or pause.</string>
+    <string name="frame_selector_default">Frame 0:00.000</string>
+    <string name="frame_info_format">Frame %1$d/%2$d (%3$02d:%4$02d)</string>
+    <string name="frame_selector_helper">The last frame is selected by default. Drag to pick another frame.</string>
+    <string name="frame_selector_full_res">Full-resolution export (renders again)</string>
+    <string name="done">Done</string>
+    <string name="cancel">Cancel</string>
+
     <string name="source_folder">Folder</string>
     <string name="source_video">Video</string>
     <string name="source_images">Images</string>
     <string name="source_last">Last</string>
     <string name="ratio_label">Ratio: %s</string>
-    
-    <!-- Split-Button Dynamic Labels -->
+
+    <!-- Split-button dynamic labels -->
     <string name="load_media">Load media</string>
     <string name="load_video">Load video</string>
     <string name="load_images">Load images</string>
     <string name="load_folder">Load folder</string>
     <string name="change_media">Change media</string>
-    <string name="generate_video">Apply Effect</string>
+    <string name="generate_video">Apply effect</string>
     <string name="effect_picker_title">Choose an effect</string>
     <string name="effect_picker_hint">Each tile is a live preview of what the filter does. Tap to apply.</string>
     <string name="effect_picker_close">Close</string>
@@ -20,68 +41,217 @@
     <string name="effect_picker_selected">%1$s selected</string>
     <string name="share_video">Share video</string>
     <string name="share_image">Share image</string>
-    <string name="save_gallery">Save to Gallery</string>
+    <string name="save_gallery">Save to gallery</string>
     <string name="stabilize">Stabilize</string>
+    <string name="stabilize_on">Stabilize · On</string>
+    <string name="stabilize_off">Stabilize · Off</string>
+    <string name="smoothing_value">Smoothing: %1$d</string>
+    <string name="mask_mode_zoom">Zoom</string>
+    <string name="mask_mode_draw">Draw</string>
+    <string name="mask_mode_erase">Erase</string>
+    <string name="mask_more">More mask options</string>
+    <string name="mask_options">Mask options</string>
+    <string name="mask_auto_play_hint">Play the source while you draw.</string>
+    <string name="mask_menu_auto_play">Auto-play</string>
+    <string name="mask_menu_stabilization_mode">Stabilization mode</string>
+    <string name="mask_menu_lock">Lock to first frame</string>
+    <string name="mask_menu_smooth">Smooth motion (keep pans)</string>
+    <string name="mask_menu_smoothing">Smoothing</string>
+    <string name="mask_menu_light">Light</string>
+    <string name="mask_menu_medium">Medium</string>
+    <string name="mask_menu_strong">Strong</string>
+    <string name="mask_menu_max_crop">Max crop</string>
+    <string name="mask_menu_crop_none">None (may show edges)</string>
+    <string name="mask_menu_crop_5" formatted="false">5%</string>
+    <string name="mask_menu_crop_10" formatted="false">10%</string>
+    <string name="mask_menu_undo">Undo</string>
+    <string name="mask_menu_redo">Redo</string>
+    <string name="mask_menu_erase_all">Erase entire mask</string>
+    <string name="mask_menu_fill_all">Fill entire mask</string>
+    <string name="mask_menu_invert">Invert mask</string>
     <string name="rotate">Rotate</string>
     <string name="aspect_ratio">Ratio</string>
-    
-    <!-- Menu Options -->
-    <string name="menu_load_last">Load Last Session</string>
-    <string name="menu_pick_video">Pick a Video</string>
-    <string name="menu_pick_images">Pick an Image Sequence</string>
-    <string name="menu_pick_folder">Pick a Folder</string>
-    <string name="menu_edit_mask">Edit Mask</string>
+
+    <!-- Section headers -->
+    <string name="section_trim">Trim</string>
+    <string name="section_intensity">Intensity</string>
+    <string name="label_effect">Effect</string>
+    <string name="label_endless">Endless</string>
+    <string name="label_sampling">Sampling</string>
+
+    <string name="source_types_hint">Video · Photo sequence · Folder</string>
+    <string name="fill_screen">Fill screen</string>
+    <string name="load_options">Load options</string>
+    <string name="change_media_options">Change media options</string>
+    <string name="generate_options">Generate options</string>
+    <string name="share">Share</string>
+    <string name="save">Save</string>
+    <string name="video_settings">Video settings</string>
+    <string name="image_settings">Image settings</string>
+    <string name="video_settings_hint">Resolution, encoding, and advanced output.</string>
+    <string name="image_settings_hint">Choose the still format, or pick a specific frame.</string>
+    <string name="h265_hint">Smaller files on supported devices.</string>
+    <string name="advanced_hint">Bitrate and frame rate.</string>
+    <string name="resolution_720p">720p</string>
+    <string name="resolution_1080p">1080p</string>
+    <string name="resolution_4k">4K (source permitting)</string>
+    <string name="reencoding_h265">Re-encoding with H.265…</string>
+    <string name="reencoding_h264">Re-encoding with H.264…</string>
+    <string name="rerendering_at">Re-rendering at %1$s…</string>
+    <string name="effect_default">None</string>
+    <string name="effect_default_description">No effect applied.</string>
+    <string name="helper_no_effect">Standard video: applies your crop, rotation, and stabilization.</string>
+    <string name="intensity_value_default">10 frames</string>
+    <string name="helper_stacking_short">How many source frames are merged into one output frame.</string>
+    <string name="speed_summary_default">1x speed</string>
+    <string name="smoothing_default">Smoothing: 60</string>
+    <string name="intensity_locked">Locked for Super Resolution</string>
+    <string name="speed_summary">%1$dx speed · skips %2$d frames</string>
+    <string name="speed_not_used">Not used by Super Resolution</string>
+    <string name="render_options">Render options</string>
+    <string name="rendering">Rendering</string>
+    <string name="rendering_starting">Starting…</string>
+    <string name="rendering_stabilizing">Stabilizing and rendering</string>
+    <string name="rendering_full_res">Rendering full-resolution image</string>
+    <string name="processing">Processing…</string>
+    <string name="processing_percent">Processing… %1$d%%</string>
+    <string name="please_wait">Please wait…</string>
+    <string name="no_media_loaded">No media loaded</string>
+    <string name="loading_cancelled">Loading cancelled</string>
+    <string name="cancelling">Cancelling…</string>
+    <string name="force_close">Force close</string>
+    <string name="force_killing">Force closing the renderer…</string>
+    <string name="render_options_hint">Choose how many frames to use and how the result plays back.</string>
+    <string name="input_speed_default">Input speed: 1x</string>
+    <string name="input_speed_value">Input speed: %1$dx</string>
+    <string name="input_speed_hint">High speed uses fewer frames in the render.</string>
+    <string name="input_speed_locked">Input speed: not used by Super Resolution</string>
+    <string name="input_speed_locked_hint">Super Resolution needs every frame.</string>
+    <string name="preview_fps_default">Preview: 30 fps</string>
+    <string name="preview_fps_value">Preview: %1$d fps</string>
+    <string name="preview_fps_hint">Also sets the playback speed of the output.</string>
+    <string name="preserve_audio">Preserve audio</string>
+    <string name="preserve_audio_hint">Extract and sync the original audio.</string>
+    <string name="auto_save">Auto-save to gallery</string>
+    <string name="auto_save_on">Auto-save after render is on</string>
+    <string name="auto_save_off">Auto-save after render is off</string>
+
+    <plurals name="intensity_value">
+        <item quantity="one">%d frame</item>
+        <item quantity="other">%d frames</item>
+    </plurals>
+
+    <!-- Menu options -->
+    <string name="menu_load_last">Load last session</string>
+    <string name="menu_pick_video">Pick a video</string>
+    <string name="menu_pick_images">Pick an image sequence</string>
+    <string name="menu_pick_folder">Pick a folder</string>
+    <string name="menu_edit_mask">Edit mask</string>
     <string name="menu_subsample">Subsampling</string>
-    <string name="menu_auto_save">Save video to gallery automatically after rendering is finished</string>
-    <string name="menu_h265">H.265 (HEVC)</string>
     <string name="menu_resolution">Resolution</string>
     <string name="menu_bitrate">Bitrate</string>
-    <string name="menu_fps">Frame Rate</string>
-    <string name="menu_pick_frame">Pick Specific Frame</string>
-    <string name="menu_full_res">Full-Res Render</string>
-    
-    <!-- Helper Texts -->
-    <string name="helper_stacking">Average Stacking - skipping every Nth frame</string>
+    <string name="menu_fps">Frame rate</string>
+    <string name="menu_pick_frame">Pick a specific frame</string>
+    <string name="menu_image_format">Save format</string>
+    <string name="render_progress_idle">Rendering</string>
+    <string name="render_progress_value">%1$d%% · %2$d/%3$d</string>
+    <string name="blend_weight_label">Blend weight: 50%%</string>
+    <string name="blend_weight_value">Blend weight: %1$d%%</string>
+    <string name="hold_to_preview">Hold to preview original</string>
+    <string name="format_auto">Auto (DNG for RAW)</string>
+    <string name="format_dng">DNG (linear RGB)</string>
+    <string name="format_tiff">TIFF (16-bit)</string>
+    <string name="format_png">PNG</string>
+    <string name="format_jpeg">JPEG</string>
+
+    <!-- Helper texts -->
+    <string name="helper_stacking">Average stacking — skipping every Nth frame</string>
     <string name="helper_video_specs">%1$s at %2$d fps%3$s</string>
     <string name="helper_frame">Frame %1$d at %2$d x %3$d</string>
     <string name="helper_trim">Choose a part to render.</string>
-    <string name="helper_mask_edit">You can zoom in to make fine adjustments. All changes auto-saved.</string>
+    <string name="helper_mask_edit">Draw over the subject to keep it perfectly still. Pinch to zoom while drawing.</string>
     <string name="helper_speed">at %dx speed</string>
     <string name="helper_image_frame">Frame %1$d selected</string>
     <string name="helper_resolution">%1$s at %2$d fps</string>
-    
-    <!-- Toast Messages -->
+    <string name="helper_stabilize">Removes hand shake and jitter for a perfectly smooth timelapse.</string>
+    <string name="helper_smoothing">Higher values allow a wider, slower correction.</string>
+    <string name="helper_intensity">How many frames are blended into each output frame.</string>
+    <string name="helper_trim_range">Pick the portion of the clip to render.</string>
+
+    <!-- Toast messages -->
     <string name="toast_mask_saved">Mask saved</string>
     <string name="toast_video_saved">Video saved to gallery</string>
     <string name="toast_image_saved">Image saved to gallery</string>
-    
+
     <!-- Labels -->
-    <string name="label_auto_align">Stabilize Camera (Removes shaky hand movements for a perfectly smooth timelapse)</string>
-    <string name="label_crop_images">Crop Images</string>
-    <string name="label_endless">Endless</string>
-    <string name="label_sampling">Sampling</string>
-    <string name="label_effect">Effect</string>
+    <string name="label_auto_align">Stabilize camera</string>
+    <string name="label_crop_images">Crop images</string>
 
     <string name="range_slider_helper_text">Default 10 seconds / 300 frames. Select the portion you wish to render.</string>
-    <string name="status_preview_chunk_video">Selected: %1$s to %2$s (Preview Chunk — %3$s)</string>
-    <string name="status_preview_chunk_images">Selected: %1$d frames (Preview Chunk)</string>
-    <string name="status_full_video">Selected: Full Video (%1$s)</string>
-    <string name="status_full_images">Selected: All %1$d Frames</string>
-    <string name="advanced_settings_label">Advanced Settings —</string>
-    <string name="export_settings_label">Export Settings —</string>
+    <string name="status_preview_chunk_video">Selected %1$s to %2$s · %3$s</string>
+    <string name="status_full_video">Full clip · %1$s</string>
+    <plurals name="status_preview_chunk_images">
+        <item quantity="one">Selected %d frame</item>
+        <item quantity="other">Selected %d frames</item>
+    </plurals>
+    <plurals name="status_full_images">
+        <item quantity="one">All %d frame</item>
+        <item quantity="other">All %d frames</item>
+    </plurals>
+    <string name="advanced_settings_label">Advanced settings</string>
+    <string name="export_settings_label">Export settings</string>
     <string name="finish_image_helper_text">Save the current preview as a high-quality photograph.</string>
+    <string name="current_frame">Current frame</string>
     <string name="finish_video_helper_text">Save the entire edited timelapse video to your gallery.</string>
+    <string name="finish_video_not_ready">Apply an effect in the Effects tab to create a video you can share.</string>
+    <string name="finish_video_mfsr">Super Resolution creates a still image, not a video.</string>
+
+    <!-- Export all frames (Finish tab, processed output) -->
+    <string name="export_all_frames">Export all frames…</string>
+    <string name="export_frames_name_hint">Folder name (optional)</string>
+    <plurals name="export_frames_summary">
+        <item quantity="one">%1$d frame · %2$s · %3$s</item>
+        <item quantity="other">%1$d frames · %2$s · %3$s</item>
+    </plurals>
+    <string name="export_frames_estimate">Estimated size: ~%1$s</string>
+    <string name="export_frames_warning">Every frame is rendered at full resolution with the current effect, Transform and stabilization, then saved into a NEW folder under Pictures/TimeLapse. This can take a long time.</string>
+    <string name="export_frames_start">Export frames</string>
+    <string name="export_frames_busy">Wait for the current render to finish.</string>
+    <string name="export_frames_progress_title">Exporting frames</string>
+    <plurals name="export_frames_progress_message">
+        <item quantity="one">%1$d frame</item>
+        <item quantity="other">%1$d frames</item>
+    </plurals>
+    <string name="export_frames_percent">%1$d%%</string>
+    <plurals name="export_frames_complete">
+        <item quantity="one">Exported %1$d frame to %2$s</item>
+        <item quantity="other">Exported %1$d frames to %2$s</item>
+    </plurals>
+    <plurals name="export_frames_cancelled">
+        <item quantity="one">Export cancelled — %1$d frame saved</item>
+        <item quantity="other">Export cancelled — %1$d frames saved</item>
+    </plurals>
+    <plurals name="export_frames_failed">
+        <item quantity="one">Export finished with %1$d failed frame</item>
+        <item quantity="other">Export finished with %1$d failed frames</item>
+    </plurals>
 
     <string name="finish_image_section_header">Image</string>
-    <string name="finish_save_rendered_frame">Save Rendered Frame</string>
-    <string name="finish_select_frame">Select Frame</string>
-    <string name="finish_save_full_res_image">Save Full-Res Image</string>
+    <string name="finish_save_rendered_frame">Save rendered frame</string>
+    <string name="finish_select_frame">Select frame</string>
+    <string name="finish_save_full_res_image">Save full-res image</string>
     <string name="finish_video_section_header">Video</string>
-    <string name="finish_save_video">Save Video</string>
-    <string name="finish_h265_switch">High Efficiency (H.265)</string>
-    <string name="finish_h265_not_supported">H.265 not supported on this device.</string>
+    <string name="finish_save_video">Save video</string>
+    <string name="finish_h265_switch">High efficiency (H.265)</string>
+    <string name="finish_h265_not_supported">H.265 is not supported on this device.</string>
     <string name="finish_bitrate_label">Bitrate</string>
-    <string name="finish_fps_label">Frame Rate (FPS)</string>
+    <string name="finish_fps_label">Frame rate (fps)</string>
+    <string name="toast_saving_video">Saving video…</string>
+    <string name="toast_saving_image">Saving image…</string>
+    <string name="toast_rendering_fullres">Rendering full-resolution image…</string>
+    <string name="toast_no_image">No image available</string>
+    <string name="label_bitrate_value">Bitrate: %1$d%%</string>
+    <string name="label_frame_rate_value">Frame rate: %1$d fps</string>
 
     <string-array name="effect_names">
         <item>None</item>
@@ -95,6 +265,7 @@
         <item>Darken (Noise Clean)</item>
         <item>Motion Extract</item>
         <item>Median (Cleanest)</item>
+        <item>Clean Stack</item>
         <item>Super Resolution</item>
     </string-array>
 
@@ -110,20 +281,7 @@
         <item>Removes flickering by keeping darkest pixels.</item>
         <item>Isolates only what moved in the scene.</item>
         <item>Best for removing people/moving objects.</item>
+        <item>8 to 30 aligned frames merged at 1x: less noise, clean colour, no upscale.</item>
         <item>Multi-frame super resolution from a selected anchor frame.</item>
-    </string-array>
-
-    <string-array name="effect">
-        <item>Average</item>
-        <item>Motion Blur</item>
-        <item>Light Trails</item>
-        <item>Lighten Average</item>
-        <item>Darken (Noise Clean)</item>
-        <item>HDR</item>
-        <item>Sum (Long Exposure)</item>
-        <item>Median (Cleanest)</item>
-        <item>Motion Extract</item>
-        <item>Transition</item>
-        <item>None</item>
     </string-array>
 </resources>

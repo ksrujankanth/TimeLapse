@@ -3,9 +3,7 @@ package com.dan.timelapse.widgets
 import android.content.Context
 import android.graphics.*
 import android.util.AttributeSet
-import android.view.GestureDetector
 import android.view.MotionEvent
-import android.view.ScaleGestureDetector
 import android.view.View
 import androidx.core.graphics.toRect
 import kotlin.math.max
@@ -25,21 +23,12 @@ open class TouchImageView @JvmOverloads constructor(
 ) : View(context, attrs, defStyleAttr), ZoomableFrameLayout.ContentBoundsProvider {
 
     companion object {
-        const val ACTION_NONE = 0
-        const val ACTION_MOVE = 10
-        const val ACTION_DOUBLE_TAP = 11
-        const val ACTION_SCALE = 20
-
         const val MAX_PIXEL_ZOOM = 10 // bitmap pixels / view pixel
     }
 
     private var _listener: TouchImageViewListener? = null
     private var _surfaceReadyListener: OnSurfaceReadyListener? = null
     private var _bitmap: Bitmap? = null
-    private var action = ACTION_NONE
-    private var actionScale = 1.0f
-    private val actionScaleCenter = PointF()
-    private val actionMove = PointF()
     private val _viewRect = RectF()
     private val bgPaint = Paint()
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -73,44 +62,6 @@ open class TouchImageView @JvmOverloads constructor(
             val bitmap = this._bitmap ?: return 1f
             return bitmap.width / _viewRect.width()
         }
-
-    private val scaleGestureDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.OnScaleGestureListener {
-        override fun onScale(detector: ScaleGestureDetector): Boolean {
-            action = max(action, ACTION_SCALE)
-            actionScale = detector.scaleFactor
-            actionScaleCenter.set(detector.focusX, detector.focusY)
-            return true
-        }
-
-        override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
-            return true
-        }
-
-        override fun onScaleEnd(detector: ScaleGestureDetector) {
-        }
-    })
-
-    private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
-        override fun onDoubleTap(e: MotionEvent): Boolean {
-            action = max(action, ACTION_DOUBLE_TAP)
-            return true
-        }
-
-        override fun onScroll(
-            e1: MotionEvent?,
-            e2: MotionEvent,
-            distanceX: Float,
-            distanceY: Float
-        ): Boolean {
-            action = max(action, ACTION_MOVE)
-            actionMove.set(distanceX, distanceY)
-            return true
-        }
-
-        override fun onDown(e: MotionEvent): Boolean {
-            return true
-        }
-    })
 
     fun setListener(lister: TouchImageViewListener?) {
         _listener = lister
@@ -298,10 +249,6 @@ open class TouchImageView @JvmOverloads constructor(
 
     override fun onTouchEvent(event: MotionEvent?): Boolean {
         if (null == event) return true
-
-        // Let the standard gesture detectors run
-        scaleGestureDetector.onTouchEvent(event)
-        gestureDetector.onTouchEvent(event)
 
         val action = event.action and MotionEvent.ACTION_MASK
 

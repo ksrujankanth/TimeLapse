@@ -31,8 +31,9 @@ local.properties
 # Demo images removed from tree; retrievable from history if ever needed
 /examples/
 
-# Machine-specific prompt dumps
+# Machine-specific prompt dumps / session transcripts
 prompts_timelap_*.txt
+/full_code.txt
 
 # Private Signing Keys
 keystore.config
@@ -64,8 +65,15 @@ __pycache__/
 *.pyc
 
 
+# RAW/DNG sample renders (generated, tens of MB each; README stays tracked)
+raw-dng-samples/*.dng
+
 # Device test fixtures
 mfsr-burst*/
 mfsr-keyburst/
 real-bench/
+
+# Noise-lab generated artifacts (scripts are tracked; the .npy stacks are hundreds of MB)
+tools/noise-lab/out/
+tools/noise-lab/__pycache__/
 

@@ -22,6 +22,7 @@ class EtaEngine(
 ) {
     private val model = EtaModel(now)
     private val lock = Any()
+    @Volatile
     private var loaded = false
 
     /**

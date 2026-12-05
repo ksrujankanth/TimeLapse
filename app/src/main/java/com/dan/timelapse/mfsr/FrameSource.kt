@@ -4,9 +4,9 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
-import android.os.Build
 import android.util.Log
 import com.dan.timelapse.framesinput.FramesInput
+import com.dan.timelapse.utils.VideoContainerProbe
 import org.opencv.android.Utils
 import org.opencv.core.CvType
 import org.opencv.core.Mat
@@ -33,6 +33,13 @@ interface FrameSource {
     val isHighBitDepth: Boolean get() = false
 
     /**
+     * Local path to the first camera RAW frame, when this source has one.
+     * Used to copy the camera Make/Model and EXIF into a DNG. Null for videos
+     * and for JPEG/TIFF sequences.
+     */
+    val rawMetadataSource: String? get() = null
+
+    /**
      * Optional 16-bit frame for MFSR's fusion pass only. Alignment always uses the
      * 8-bit [getFrame], so gate thresholds never change units. Null = fall back.
      */
@@ -52,6 +59,7 @@ class VideoFrameSource(
 ) : FrameSource {
     private val retriever = MediaMetadataRetriever()
     private var released = false
+    private val fps: Float
 
     override val totalFrames: Int
     override val width: Int
@@ -73,32 +81,47 @@ class VideoFrameSource(
         }
         if (!ok) throw lastErr ?: RuntimeException("Failed to open video")
 
-        val frameCountStr = retriever.extractMetadata(
+        val metadataCount = retriever.extractMetadata(
             MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT
-        )
-        totalFrames = frameCountStr?.toIntOrNull() ?: run {
-            // Fallback estimate via duration + fps
-            val durationMs = retriever.extractMetadata(
-                MediaMetadataRetriever.METADATA_KEY_DURATION
-            )?.toLongOrNull() ?: 0L
-            val fps = retriever.extractMetadata(
-                MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE
-            )?.toFloatOrNull() ?: 30f
-            ((durationMs / 1000.0) * fps).toInt()
-        }.coerceAtLeast(1)
+        )?.toIntOrNull()?.takeIf { it > 0 }
+        val metadataDurationMs = retriever.extractMetadata(
+            MediaMetadataRetriever.METADATA_KEY_DURATION
+        )?.toLongOrNull()?.takeIf { it > 0L } ?: 0L
+        val captureFps = retriever.extractMetadata(
+            MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE
+        )?.toFloatOrNull()?.takeIf { it > 0f }
+
+        // A fragmented MP4 has an empty moov sample table and often no duration, so the
+        // retriever reports neither a count nor a length (duration*fps then collapses to
+        // 1 frame). One header-only container walk gives both, plus the real rate. This
+        // runs on the render/IO thread that builds MFSR, never on the UI thread.
+        val probe = if (metadataCount == null || captureFps == null || metadataDurationMs <= 0L) {
+            VideoContainerProbe.probe(context, videoUri)
+        } else null
+
+        fps = captureFps
+            ?: probe?.frameRate?.takeIf { it > 0 }?.toFloat()
+            ?: 30f
+
+        val durationMs = metadataDurationMs.takeIf { it > 0L } ?: probe?.durationMs ?: 0L
+        val frameCount = metadataCount
+            ?: probe?.frameCount?.takeIf { it > 0 }
+            ?: if (durationMs > 0L) ((durationMs / 1000.0) * fps).toInt() else 0
+        totalFrames = frameCount.coerceAtLeast(1)
 
         width = retriever.extractMetadata(
             MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH
-        )?.toIntOrNull() ?: 1920
+        )?.toIntOrNull()?.takeIf { it > 0 }
+            ?: probe?.width?.takeIf { it > 0 }
+            ?: 1920
         height = retriever.extractMetadata(
             MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT
-        )?.toIntOrNull() ?: 1080
+        )?.toIntOrNull()?.takeIf { it > 0 }
+            ?: probe?.height?.takeIf { it > 0 }
+            ?: 1080
     }
 
     private fun getFrameAtTimeMs(index: Int): Long {
-        val fps = retriever.extractMetadata(
-            MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE
-        )?.toFloatOrNull() ?: 30f
         return (index / fps * 1_000_000).toLong()
     }
 
@@ -125,17 +148,22 @@ class VideoFrameSource(
     override fun getFrame(index: Int): Mat? {
         if (released) return null
         return try {
-            var bitmap: Bitmap?
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                bitmap = retriever.getFrameAtIndex(index)
-                // getFrameAtIndex() is unreliable on many devices (returns null for
-                // HEVC / certain codecs). Fall back to getFrameAtTime when it fails.
-                if (bitmap == null) {
-                    Log.w("VideoFrameSource", "getFrameAtIndex($index) returned null, falling back to getFrameAtTime")
-                    bitmap = retriever.getFrameAtTime(getFrameAtTimeMs(index), MediaMetadataRetriever.OPTION_CLOSEST)
-                }
-            } else {
-                bitmap = retriever.getFrameAtTime(getFrameAtTimeMs(index), MediaMetadataRetriever.OPTION_CLOSEST)
+            // getFrameAtIndex() is unreliable on many devices: it returns null for
+            // HEVC / certain codecs and THROWS `IllegalArgumentException("s == null")`
+            // for fragmented MP4 on Android 10. Both mean "use the time path".
+            var bitmap: Bitmap? = try {
+                retriever.getFrameAtIndex(index)
+            } catch (e: Exception) {
+                Log.w(
+                    "VideoFrameSource",
+                    "getFrameAtIndex($index) failed: ${e.message}, falling back to getFrameAtTime"
+                )
+                null
+            }
+            if (bitmap == null) {
+                bitmap = retriever.getFrameAtTime(
+                    getFrameAtTimeMs(index), MediaMetadataRetriever.OPTION_CLOSEST
+                )
             }
             if (bitmap == null) return null
             bitmapToRgbMat(bitmap)
@@ -162,6 +190,7 @@ class ImagesFrameSource(private val framesInput: FramesInput) : FrameSource {
     override val width: Int = framesInput.width
     override val height: Int = framesInput.height
     override val isHighBitDepth: Boolean get() = framesInput.isHighBitDepth
+    override val rawMetadataSource: String? get() = framesInput.rawMetadataSource
     override fun getFrame16(index: Int): Mat? = framesInput.getFrame16(index)
 
     override fun getFrame(index: Int): Mat? {

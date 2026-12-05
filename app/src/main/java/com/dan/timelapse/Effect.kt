@@ -22,7 +22,8 @@ enum class Effect {
     ENDLESS_MEDIAN_STACK,
     DIFFERENCE,
     ENDLESS_DIFFERENCE,
-    SUPER_RESOLUTION;
+    SUPER_RESOLUTION,
+    CLEAN_STACK;
 
     val supportsEndless: Boolean
         get() = when(this) {
@@ -60,6 +61,19 @@ enum class Effect {
             ENDLESS_DIFFERENCE -> DIFFERENCE
             else -> this
         }
+
+    /**
+     * True when this build has a filter that can actually produce the effect.
+     *
+     * `DIFFERENCE` is legacy: no filter class was ever written, so it fell
+     * through the consumer `when` in [com.dan.timelapse.VideoProcessor] to the
+     * plain writer and produced an UNPROCESSED video labelled "Difference". It
+     * is not in [UI_ORDER], so only a persisted session ordinal can select it.
+     * The enum values stay (session restore stores ordinals) but the renderer
+     * refuses them instead of lying about the output.
+     */
+    val isRenderable: Boolean
+        get() = this != DIFFERENCE && this != ENDLESS_DIFFERENCE
 
     /**
      * True when the render wraps this effect in a sliding-window stack filter
@@ -100,7 +114,15 @@ enum class Effect {
             MEDIAN_STACK, ENDLESS_MEDIAN_STACK -> "Median"
             DIFFERENCE, ENDLESS_DIFFERENCE -> "Difference"
             SUPER_RESOLUTION -> "Super Resolution"
+            CLEAN_STACK -> "Clean Stack"
         }
+
+    /**
+     * True for effects that consume a still sequence and write one image. Video
+     * renders must refuse these instead of falling through to an unprocessed encode.
+     */
+    val isStillOnly: Boolean
+        get() = this == CLEAN_STACK
 
     companion object {
         /**
@@ -121,6 +143,7 @@ enum class Effect {
             DARKEST_PIXELS,
             MOTION_EXTRACTION,
             MEDIAN_STACK,
+            CLEAN_STACK,
             SUPER_RESOLUTION
         )
     }

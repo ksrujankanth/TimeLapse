@@ -59,9 +59,9 @@ object EffectPickerDialog {
         private val selectedDescription: String
     ) {
 
-        fun setSelected(selected: Boolean, accent: Int, density: Float) {
+        fun setSelected(selected: Boolean, accent: Int, outline: Int, density: Float) {
             card.strokeWidth = if (selected) (2.5f * density).toInt() else (1f * density).toInt()
-            card.strokeColor = if (selected) accent else 0x1FFFFFFF
+            card.strokeColor = if (selected) accent else outline
             card.setCardBackgroundColor(
                 if (selected) ColorUtils.setAlphaComponent(accent, 46) else Color.TRANSPARENT
             )
@@ -78,8 +78,9 @@ object EffectPickerDialog {
         dialog.setContentView(root)
 
         val density = context.resources.displayMetrics.density
-        val surface = ContextCompat.getColor(context, R.color.colorSurface)
+        val surface = ContextCompat.getColor(context, R.color.colorSurfaceContainerHigh)
         val onSurface = ContextCompat.getColor(context, R.color.colorOnSurface)
+        val outline = ContextCompat.getColor(context, R.color.colorOutlineVariant)
         val accent = ContextCompat.getColor(context, R.color.colorPrimary)
         val names = context.resources.getStringArray(R.array.effect_names)
 
@@ -89,7 +90,7 @@ object EffectPickerDialog {
         sheet.background = GradientDrawable().apply {
             cornerRadius = 26f * density
             setColor(surface)
-            setStroke((1f * density).toInt(), 0x1FFFFFFF)
+            setStroke((1f * density).toInt(), outline)
         }
 
         root.findViewById<TextView>(R.id.effectPickerTitle).setTextColor(onSurface)
@@ -114,7 +115,7 @@ object EffectPickerDialog {
 
             cells.forEachIndexed { i, cell ->
                 if (i == index) {
-                    cell.setSelected(true, accent, density)
+                    cell.setSelected(true, accent, outline, density)
                     cell.card.animate().cancel()
                     cell.card.animate()
                         .scaleX(1.045f).scaleY(1.045f)
@@ -162,7 +163,7 @@ object EffectPickerDialog {
             setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-            setDimAmount(0.80f)
+            setDimAmount(0.60f)
         }
 
         val basePad = (10f * density).toInt()
@@ -179,6 +180,19 @@ object EffectPickerDialog {
         root.requestApplyInsets()
 
         dialog.show()
+
+        // A quiet entrance: the sheet is a navigation step, not a popup. Starting
+        // 4 % small and fading in makes the dim-behind transition feel deliberate.
+        sheet.alpha = 0f
+        sheet.scaleX = 0.96f
+        sheet.scaleY = 0.96f
+        sheet.animate()
+            .alpha(1f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(180)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
     }
 
     private fun buildGrid(
@@ -190,9 +204,9 @@ object EffectPickerDialog {
         onPick: (Int) -> Unit
     ) {
         val density = context.resources.displayMetrics.density
-        // 14 dp between tiles: at 10 dp they read as one continuous sheet, and each
-        // preview has to look like an independent, tappable tile.
-        val gap = (14f * density).toInt()
+        // 10 dp reads as separate tiles without spending vertical space the grid
+        // needs to show all twelve effects without scrolling on a 411 x 891 phone.
+        val gap = (10f * density).toInt()
         val names = context.resources.getStringArray(R.array.effect_names)
         val rows = (Effect.UI_ORDER.size + COLUMNS - 1) / COLUMNS
 
@@ -279,7 +293,7 @@ object EffectPickerDialog {
             name = name,
             selectedDescription = context.getString(R.string.effect_picker_selected, name)
         )
-        cell.setSelected(selected, accent, density)
+        cell.setSelected(selected, accent, context.getColor(R.color.colorOutlineVariant), density)
         return cell
     }
 }

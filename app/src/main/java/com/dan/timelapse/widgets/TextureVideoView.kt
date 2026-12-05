@@ -323,7 +323,7 @@ class TextureVideoView @JvmOverloads constructor(
         }
     }
 
-    private fun handleDeadSystemException(e: RuntimeException) {
+    private fun handleDeadSystemException(@Suppress("UNUSED_PARAMETER") e: RuntimeException) {
         // The media server died. Release the zombie player.
         try {
             mediaPlayer?.release()

@@ -5,6 +5,7 @@ import android.provider.DocumentsContract
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
 import com.dan.timelapse.MainViewModel
+import com.dan.timelapse.raw.RawDecoder
 import com.dan.timelapse.utils.UriFile
 import org.opencv.android.Utils
 import org.opencv.core.CvType
@@ -12,7 +13,10 @@ import org.opencv.core.Mat
 import org.opencv.imgcodecs.Imgcodecs
 import org.opencv.imgproc.Imgproc
 import java.io.File
+import java.io.FileNotFoundException
+import java.io.IOException
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.yield
 
 class ImagesFramesInput(
@@ -21,7 +25,13 @@ class ImagesFramesInput(
     private val skipProbing: Boolean = false,
     private val onProgress: (Int, Int, String) -> Unit = { _, _, _ -> },
     /** Tree URI of the source folder, when this sequence came from a folder picker. */
-    private val treeUri: Uri? = null
+    private val treeUri: Uri? = null,
+    /**
+     * Polled by the blocking probe/decode passes so the loading dialog's Cancel
+     * button can stop a large folder scan. Suspending loops also observe job
+     * cancellation, but the constructor's probe pass has no suspension points.
+     */
+    private val cancelCheck: (() -> Boolean)? = null
 ) : FramesInput() {
 
     companion object {
@@ -45,7 +55,8 @@ class ImagesFramesInput(
         suspend fun fromFolder(
             folderUriFile: UriFile, 
             model: MainViewModel, 
-            onProgress: (Int, Int, String) -> Unit = { _, _, _ -> }
+            onProgress: (Int, Int, String) -> Unit = { _, _, _ -> },
+            cancelCheck: (() -> Boolean)? = null
         ): ImagesFramesInput {
             val context = folderUriFile.context
             
@@ -55,12 +66,13 @@ class ImagesFramesInput(
 
             val allFiles = documentFile.listFiles()
             yield() // Allow cancellation
+            if (cancelCheck?.invoke() == true) throw CancellationException("Folder scan cancelled")
 
             onProgress(0, allFiles.size, "Filtering images...")
             // Extract, filter for images. Prefer EXIF DateTimeOriginal, fall back to file lastModified.
             // This ensures images captured on a real camera are sorted by capture time even if
             // lastModified has been rewritten by a file transfer or backup tool.
-            val imageFiles = mutableListOf<Pair<DocumentFile, Long>>()
+            val imageFiles = mutableListOf<Triple<DocumentFile, Long, String>>()
 
             // Reading EXIF means opening every file over SAF. On a 1500-file folder that
             // took minutes (observed: >3 min and still filtering on a Pixel 4a), which
@@ -73,12 +85,14 @@ class ImagesFramesInput(
             }
 
             allFiles.forEachIndexed { index, df ->
+                if (cancelCheck?.invoke() == true) throw CancellationException("Folder scan cancelled")
                 if (index % 20 == 0) {
                     onProgress(index, allFiles.size, "Filtering ($index/${allFiles.size})...")
                     yield()
                 }
                 val lowerName = df.name?.lowercase(Locale.US) ?: ""
                 val isImage = df.type?.startsWith("image/") == true ||
+                    RawDecoder.isRawName(lowerName) ||
                     lowerName.endsWith(".tif") || lowerName.endsWith(".tiff") ||
                     lowerName.endsWith(".png") || lowerName.endsWith(".jpg") ||
                     lowerName.endsWith(".jpeg")
@@ -104,30 +118,54 @@ class ImagesFramesInput(
                     } catch (_: Exception) {
                         df.lastModified()
                     }
-                    imageFiles.add(Pair(df, sortKey))
+                    imageFiles.add(Triple(df, sortKey, df.name ?: ""))
                 }
             }
             
             val sortedFiles = imageFiles.sortedWith(
-                compareBy<Pair<DocumentFile, Long>> { it.second }
+                compareBy<Triple<DocumentFile, Long, String>> { it.second }
                     // lastModified is the copy time for a transferred folder, and equal
                     // keys fall back to provider order (not name order). Name order is
                     // capture order for camera output, so use it as the tie-break.
+                    // The name is resolved ONCE per file, before sorting: DocumentFile.name
+                    // is a content-resolver query, and fetching it inside the comparator
+                    // fired two uncached SAF queries per comparison (the PC-copied-folder
+                    // case ties on every comparison).
                     .thenComparator { a, b ->
-                        com.dan.timelapse.utils.NaturalOrder.compare(
-                            a.first.name ?: "",
-                            b.first.name ?: ""
-                        )
+                        com.dan.timelapse.utils.NaturalOrder.compare(a.third, b.third)
                     }
             ).map { it.first }
 
-if (sortedFiles.isEmpty()) throw Exception("No images found in folder")
+            if (sortedFiles.isEmpty()) {
+                // androidx DocumentFile.listFiles() returns an empty array on EVERY
+                // failure, so an empty list alone cannot tell "deleted folder" from
+                // "provider temporarily unavailable". Ask the provider about the
+                // tree's own document row: an answered row (present or absent) is
+                // permanent (FileNotFoundException clears the saved session); a
+                // failed query is transient (IOException keeps it).
+                val docUri = DocumentsContract.buildDocumentUriUsingTree(
+                    folderUriFile.uri,
+                    DocumentsContract.getTreeDocumentId(folderUriFile.uri)
+                )
+                val cursor = try {
+                    context.contentResolver.query(docUri, null, null, null, null)
+                } catch (e: Exception) {
+                    throw IOException("Folder provider unavailable: ${folderUriFile.uri}", e)
+                } ?: throw IOException("Folder provider returned no cursor")
+                cursor.use { c ->
+                    if (!c.moveToFirst()) {
+                        throw FileNotFoundException("Folder no longer exists: ${folderUriFile.uri}")
+                    }
+                }
+                throw FileNotFoundException("No images found in folder: ${folderUriFile.uri}")
+            }
             yield()
             
             val total = sortedFiles.size
             val uriFiles = mutableListOf<UriFile>()
             
             for (i in sortedFiles.indices) {
+                if (cancelCheck?.invoke() == true) throw CancellationException("Folder scan cancelled")
                 if (i % 200 == 0) {
                     onProgress(i, total, "Preparing URIs ($i/$total)...")
                     yield()
@@ -158,7 +196,7 @@ if (sortedFiles.isEmpty()) throw Exception("No images found in folder")
             
             // Keep the tree URI: it is the only URI with a persistable grant, so it is
             // what the session must store for a folder to be restorable.
-            return ImagesFramesInput(uriFiles, model, treeUri = folderUriFile.uri)
+            return ImagesFramesInput(uriFiles, model, treeUri = folderUriFile.uri, cancelCheck = cancelCheck)
          }
      }
 
@@ -169,6 +207,9 @@ if (sortedFiles.isEmpty()) throw Exception("No images found in folder")
 
     /** True when this sequence came from a folder (tree URI) picker. */
     val isFolder: Boolean get() = treeUri != null
+
+    /** True when at least one frame is a camera RAW container (DNG/CR2/NEF/ARW/...). */
+    val hasRawFrames: Boolean get() = uris.any { RawDecoder.isRawName(it.name) }
 
     /**
      * Every child URI of a MULTI-SELECT sequence.
@@ -204,17 +245,50 @@ if (sortedFiles.isEmpty()) throw Exception("No images found in folder")
     var usedHighBitDepth: Boolean = false
         private set
 
-    override val isHighBitDepth: Boolean get() = usedHighBitDepth
+    /**
+     * Cache path of the first RAW frame, kept so a DNG can copy the camera
+     * Make/Model and capture EXIF. Written under [decodeWideDepthFrame]'s
+     * monitor, read from the render thread.
+     */
+    @Volatile
+    private var rawMetadataSourcePath: String? = null
+
+    override val rawMetadataSource: String? get() = rawMetadataSourcePath
 
     /**
-     * Decode a 16-bit / float TIFF or PNG frame to 8-bit BGR.
+     * True as soon as the SOURCE DECLARES a wide-depth or RAW container, not only
+     * after the first frame has been decoded. The Save tab and MFSR need this
+     * before the preview decode completes; otherwise a RAW sequence briefly
+     * claims "JPEG" and an AUTO format choice can resolve incorrectly.
+     */
+    private val declaresWideDepth: Boolean = uris.any { uriFile ->
+        RawDecoder.isRawName(uriFile.name) ||
+            uriFile.name.lowercase(Locale.US).substringAfterLast('.', "") in WIDE_DEPTH_EXTENSIONS
+    }
+
+    override val isHighBitDepth: Boolean get() = usedHighBitDepth || declaresWideDepth
+
+    /**
+     * Decode a camera RAW, or a 16-bit / float TIFF or PNG, to RGB.
      *
-     * Returns null for anything else, so the normal BitmapFactory path keeps handling
-     * JPEG (and keeps its inSampleSize decoding). DNG is NOT supported: decoding camera
-     * RAW needs LibRaw, which is not part of OpenCV's Android build.
+     * RAW goes through LibRaw (sRGB output, camera white balance, AHD demosaic).
+     * TIFF/PNG go through OpenCV's imgcodecs. Returns null for anything else, so
+     * the normal BitmapFactory path keeps handling JPEG (and its inSampleSize
+     * decoding).
+     *
+     * [keepDepth] == true returns CV_16UC3 for MFSR's fusion pass; false returns
+     * CV_8UC3. Both are RGB, which is what the engine and BitmapFactory expect.
      */
     @Synchronized
-    private fun decodeWideDepthFrame(uriFile: UriFile, keepDepth: Boolean = false): Mat? {
+    private fun decodeWideDepthFrame(
+        uriFile: UriFile,
+        keepDepth: Boolean = false,
+        halfSize: Boolean = false
+    ): Mat? {
+        if (RawDecoder.isRawName(uriFile.name)) {
+            return decodeRawFrame(uriFile, keepDepth, halfSize)
+        }
+
         val lower = uriFile.name.lowercase(Locale.US)
         val extension = lower.substringAfterLast('.', "")
         if (extension !in WIDE_DEPTH_EXTENSIONS) return null
@@ -295,6 +369,103 @@ if (sortedFiles.isEmpty()) throw Exception("No images found in folder")
             tmp?.delete()
         }
     }
+
+    /**
+     * Copy the SAF stream to cache (LibRaw wants a real path), demosaic it, and
+     * return RGB. The native call also applies the file's orientation, so no EXIF
+     * rotation is needed here.
+     */
+    private fun decodeRawFrame(
+        uriFile: UriFile,
+        keepDepth: Boolean,
+        halfSize: Boolean
+    ): Mat? {
+        val extension = RawDecoder.extensionOf(uriFile.name).ifBlank { "raw" }
+        var tmp: File? = null
+        var decoded: Mat? = null
+        return try {
+            val temp = File.createTempFile("raw_", ".$extension", uriFile.context.cacheDir)
+            tmp = temp
+            uriFile.context.contentResolver.openInputStream(uriFile.uri)?.use { input ->
+                temp.outputStream().use { output -> input.copyTo(output) }
+            } ?: return null
+
+            // Keep ONE decoded RAW around for the session: the DNG writer
+            // re-opens it for Make/Model and capture EXIF. A rename inside
+            // cache/ is free; a second copy of a 25-60 MB RAW is not.
+            var decodePath = temp.absolutePath
+            if (rawMetadataSourcePath == null) {
+                val dir = File(uriFile.context.cacheDir, "raw_meta")
+                if (dir.mkdirs() || dir.isDirectory) {
+                    dir.listFiles()?.forEach { stale ->
+                        if (stale.name != "source.$extension") stale.delete()
+                    }
+                    val stable = File(dir, "source.$extension")
+                    if (temp.renameTo(stable)) {
+                        tmp = null
+                        decodePath = stable.absolutePath
+                        rawMetadataSourcePath = decodePath
+                    } else {
+                        try {
+                            temp.copyTo(stable, overwrite = true)
+                            rawMetadataSourcePath = stable.absolutePath
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Could not keep RAW metadata copy for ${uriFile.name}", e)
+                        }
+                    }
+                }
+            }
+
+            decoded = RawDecoder.decode(decodePath, keepDepth, halfSize)
+            if (decoded == null || decoded.empty()) {
+                Log.w(TAG, "LibRaw could not decode ${uriFile.name}")
+                return null
+            }
+
+            if (decoded.channels() != 3) {
+                val converted = Mat()
+                val code = when (decoded.channels()) {
+                    1 -> Imgproc.COLOR_GRAY2RGB
+                    4 -> Imgproc.COLOR_RGBA2RGB
+                    else -> {
+                        Log.w(TAG, "Unsupported RAW channel count ${decoded.channels()} " +
+                                "for ${uriFile.name}")
+                        converted.release()
+                        return null
+                    }
+                }
+                Imgproc.cvtColor(decoded, converted, code)
+                decoded.release()
+                decoded = converted
+            }
+
+            usedHighBitDepth = true
+            val expectedDepth = if (keepDepth) CvType.CV_16U else CvType.CV_8U
+            if (decoded.depth() != expectedDepth) {
+                Log.w(TAG, "RAW depth ${decoded.depth()} != expected $expectedDepth for " +
+                        "${uriFile.name}; converting")
+                val targetType = if (keepDepth) CvType.CV_16UC3 else CvType.CV_8UC3
+                val scale = when {
+                    decoded.depth() == CvType.CV_16U && !keepDepth -> 255.0 / 65535.0
+                    decoded.depth() == CvType.CV_8U && keepDepth -> 257.0
+                    else -> 1.0
+                }
+                decoded.convertTo(decoded, targetType, scale)
+            }
+
+            Log.i(TAG, "Decoded ${uriFile.name} via LibRaw " +
+                    "(16-bit=$keepDepth, half=$halfSize, ${decoded.cols()}x${decoded.rows()})")
+            val result = decoded
+            decoded = null
+            result
+        } catch (e: Exception) {
+            Log.w(TAG, "LibRaw decode failed for ${uriFile.name}", e)
+            null
+        } finally {
+            decoded?.release()
+            tmp?.delete()
+        }
+    }
     override val size: Int get() = uris.size
     
     // Baseline dimensions - will be set during init
@@ -319,14 +490,26 @@ if (sortedFiles.isEmpty()) throw Exception("No images found in folder")
     private fun probeResolutions() {
         try {
             val probeLimit = minOf(uris.size, 100)
+            var sawRaw = false
+            var sawNonRaw = false
+            var fastBaselineSet = false
             
-            // First pass: use fast probing with inJustDecodeBounds
+            // First pass: use fast probing with inJustDecodeBounds. Camera RAW
+            // headers cannot be probed by BitmapFactory, and decoding every RAW
+            // just to learn its size would be very slow, so the verify pass below
+            // establishes the baseline from the first decoded frame instead.
             for (i in 0 until probeLimit) {
+                if (cancelCheck?.invoke() == true) return
                 if (i % 10 == 0) {
                     onProgress(i, probeLimit, "Probing resolution ($i/$probeLimit)...")
                 }
                 try {
                     val uriFile = uris[i]
+                    if (RawDecoder.isRawName(uriFile.name)) {
+                        sawRaw = true
+                        continue
+                    }
+                    sawNonRaw = true
                     val inputStream = uriFile.context.contentResolver.openInputStream(uriFile.uri)
                     val options = android.graphics.BitmapFactory.Options().apply {
                         inJustDecodeBounds = true
@@ -334,9 +517,11 @@ if (sortedFiles.isEmpty()) throw Exception("No images found in folder")
                     android.graphics.BitmapFactory.decodeStream(inputStream, null, options)
                     inputStream?.close()
                     
-                    if (i == 0) {
+                    if (options.outWidth <= 0 || options.outHeight <= 0) continue
+                    if (!fastBaselineSet) {
                         baselineWidth = options.outWidth
                         baselineHeight = options.outHeight
+                        fastBaselineSet = true
                     } else if (options.outWidth != baselineWidth || options.outHeight != baselineHeight) {
                         hasVaryingResolutions = true
                         android.util.Log.d("ImagesFramesInput", "Varying resolution detected within first $probeLimit frames")
@@ -346,10 +531,19 @@ if (sortedFiles.isEmpty()) throw Exception("No images found in folder")
                     // Continue probing other images
                 }
             }
+
+            // A mixed RAW + JPEG/TIFF selection may still have different sensor
+            // sizes. The analysis pass must normalise those, so route it through
+            // the safe path rather than assuming a common baseline.
+            if (sawRaw && sawNonRaw) {
+                hasVaryingResolutions = true
+                android.util.Log.d("ImagesFramesInput", "Mixed RAW and non-RAW selection: normalising frames")
+            }
             
             // Second pass: verify baseline by loading actual first frame
             val verifyLimit = minOf(uris.size, 10)
             for (i in 0 until verifyLimit) {
+                if (cancelCheck?.invoke() == true) return
                 if (i % 5 == 0) {
                     onProgress(probeLimit + i, probeLimit + verifyLimit, "Verifying baseline ($i/$verifyLimit)...")
                 }
@@ -377,6 +571,34 @@ if (sortedFiles.isEmpty()) throw Exception("No images found in folder")
     override fun firstFrame(): Mat = getFrame(0) ?: Mat()
 
     /**
+     * Match the JPEG decoder's inSampleSize behaviour for wide-depth frames.
+     * RawDecoder's half-size mode only halves, so an analysis request for 1/4 or
+     * 1/8 scale still has to shrink the result (INTER_AREA, not nearest).
+     */
+    private fun downscaleForSample(frame: Mat, inSampleSize: Int): Mat {
+        val sample = inSampleSize.coerceAtLeast(1)
+        if (sample <= 1) return frame
+        val targetWidth = (baselineWidth / sample).coerceAtLeast(1)
+        if (frame.cols() <= targetWidth) return frame
+        val targetHeight = (frame.rows().toDouble() * targetWidth / frame.cols())
+            .toInt().coerceAtLeast(1)
+        val small = Mat()
+        return try {
+            Imgproc.resize(
+                frame, small,
+                org.opencv.core.Size(targetWidth.toDouble(), targetHeight.toDouble()),
+                0.0, 0.0, Imgproc.INTER_AREA
+            )
+            frame.release()
+            small
+        } catch (e: Exception) {
+            Log.w(TAG, "downscale failed for ${frame.cols()}x${frame.rows()}", e)
+            small.release()
+            frame
+        }
+    }
+
+    /**
      * Private helper that loads image without resizing (used for dimension probing).
      *
      * `@Synchronized`: this instance is driven by two threads at once — the preview
@@ -389,10 +611,19 @@ if (sortedFiles.isEmpty()) throw Exception("No images found in folder")
     private fun getFrameRaw(index: Int, inSampleSize: Int = 1): Mat? {
         if (index < 0 || index >= uris.size) return null
 
-        // 16-bit TIFF/PNG ("RAW-like") frames: BitmapFactory either downconverts or
-        // cannot decode them at all, so they bypass it entirely. OpenCV's Android
-        // build has libtiff and libpng compiled in (verified in libopencv_java4.so).
-        decodeWideDepthFrame(uris[index])?.let { return it }
+        // Camera RAW and 16-bit TIFF/PNG ("RAW-like") frames: BitmapFactory either
+        // downconverts or cannot decode them at all, so they bypass it entirely.
+        // OpenCV's Android build has libtiff/libpng; LibRaw handles the camera
+        // containers. `halfSize` is the only cheap decode reduction LibRaw offers,
+        // so an analysis request that asked for 1/4 scale still needs a resize.
+        val wide = decodeWideDepthFrame(
+            uris[index],
+            keepDepth = false,
+            halfSize = inSampleSize >= 2 && RawDecoder.isRawName(uris[index].name)
+        )
+        if (wide != null) {
+            return downscaleForSample(wide, inSampleSize)
+        }
 
         var matRGBA: Mat? = null
         var matRGB: Mat? = null
@@ -468,11 +699,7 @@ if (sortedFiles.isEmpty()) throw Exception("No images found in folder")
         // 2. Check if Fill mode is enabled
         val isFillMode = model.isZoomToFill.value ?: false
         
-        // 3. If aspect ratios match and Fill is off, simple resize is fine
-        val rawAspect = rawFrame.cols().toFloat() / rawFrame.rows().toFloat()
-        val targetAspect = baselineWidth.toFloat() / baselineHeight.toFloat()
-        
-        // If raw matches baseline and Fill mode matches aspect ratio preference, just resize
+        // 3. If the frame already matches the baseline, it needs no resize.
         if (rawFrame.cols() == baselineWidth && rawFrame.rows() == baselineHeight) {
             return rawFrame
         }
@@ -564,6 +791,8 @@ if (sortedFiles.isEmpty()) throw Exception("No images found in folder")
         while (base / (sample * 2) >= targetWidth) sample *= 2
 
         var counter = start
+        var fastPathWidth = -1
+        var fastPathHeight = -1
         while (counter < size) {
             val frame = getFrameRaw(counter, sample)
             if (frame == null) {
@@ -573,6 +802,27 @@ if (sortedFiles.isEmpty()) throw Exception("No images found in folder")
                 // early only loses the tail, which pass 2 falls back to identity for.
                 Log.w(TAG, "Analysis stopped at frame $counter of $size (decode failed)")
                 break
+            }
+            // Lazy size guard: probeResolutions() cannot read RAW headers, so an all-RAW
+            // folder with differing sensor sizes is not flagged hasVaryingResolutions.
+            // The tracker asserts when a Mat changes size mid-walk, so the first frame
+            // whose decoded dimensions differ from the first analysis frame switches the
+            // rest of the walk onto the normalising slow path. The expected size is
+            // learned, not computed, so decoder rounding cannot trigger it.
+            val frameW = frame.cols()
+            val frameH = frame.rows()
+            if (fastPathWidth < 0) {
+                fastPathWidth = frameW
+                fastPathHeight = frameH
+            } else if (frameW != fastPathWidth || frameH != fastPathHeight) {
+                frame.release()
+                Log.w(
+                    TAG,
+                    "Analysis fast path saw ${frameW}x$frameH at frame $counter, " +
+                            "expected ${fastPathWidth}x$fastPathHeight; normalising the rest"
+                )
+                super.forEachAnalysisFrame(counter, targetWidth, stride, callback)
+                return
             }
             try {
                 if (!callback(counter, frame)) break

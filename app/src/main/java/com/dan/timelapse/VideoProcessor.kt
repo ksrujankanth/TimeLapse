@@ -11,16 +11,23 @@ import com.dan.timelapse.stabilization.StabilizationTracker
 import com.dan.timelapse.stabilization.appendTrackedState
 import com.dan.timelapse.stabilization.buildPlan
 import com.dan.timelapse.stabilization.toCamState
+import com.dan.timelapse.video.RenderOutput
 import com.dan.timelapse.video.VideoWriter
 import com.dan.timelapse.images.ImageTools
 import com.dan.timelapse.framesinput.ImagesFramesInput
 import com.dan.timelapse.framesinput.FramesInput
 import com.dan.timelapse.framesinput.VideoFramesInput
+import com.dan.timelapse.output.ImageOutputFormat
+import com.dan.timelapse.output.ImageFormatConverter
+import com.dan.timelapse.raw.RawDecoder
 import com.dan.timelapse.eta.EtaJob
 import com.dan.timelapse.eta.EtaUnits
 import com.dan.timelapse.utils.HardwareUtils
 import com.dan.timelapse.utils.DeviceTier
 import com.dan.timelapse.utils.InputSpeed
+import com.dan.timelapse.utils.RenderOverrides
+import com.dan.timelapse.utils.StillStackWindow
+import com.dan.timelapse.utils.TransformMath
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.opencv.core.*
@@ -36,7 +43,13 @@ class VideoProcessor(
     private val model: MainViewModel,
     private val context: Context,
     private val width: Int,
-    private val height: Int
+    private val height: Int,
+    /**
+     * One-shot parameters for a non-interactive export (batch video export).
+     * Null means the normal Studio LiveData values are used. The fields take
+     * precedence over LiveData without ever mutating the user's settings.
+     */
+    private val renderOverrides: RenderOverrides? = null
 ) {
     var onProgress: ((Int, Int) -> Unit)? = null
     var onProgressWithStatus: ((Int, Int, String) -> Unit)? = null // (current, total, statusText)
@@ -78,9 +91,6 @@ class VideoProcessor(
     private var stabilizationMaskCache: Mat? = null
     private var stabilizationMaskSource: Long = 0L
     
-    // Padding frame for short videos
-    private var lastSeenFrameForPadding: Mat? = null
-
     /**
      * Reset filter chain state for a clean workspace.
      * Called before and after each render to prevent stale state leaking between renders.
@@ -112,19 +122,12 @@ class VideoProcessor(
         val aspectRatio = transformState.getAspectRatio()
         
         // Step 1: Apply rotation using Core.rotate
-        if (rotation > 0) {
+        val rotationCode = TransformMath.rotationCode(rotation)
+        if (rotationCode != null) {
             val rotated = Mat()
-            val rotationCode = when (rotation) {
-                90 -> Core.ROTATE_90_CLOCKWISE
-                180 -> Core.ROTATE_180
-                270 -> Core.ROTATE_90_COUNTERCLOCKWISE
-                else -> -1
-            }
-            if (rotationCode != -1) {
-                Core.rotate(processedFrame, rotated, rotationCode)
-                processedFrame.release()
-                processedFrame = rotated
-            }
+            Core.rotate(processedFrame, rotated, rotationCode)
+            processedFrame.release()
+            processedFrame = rotated
         }
         
         // Step 2: Apply aspect ratio crop (center-crop) if specified
@@ -146,28 +149,20 @@ class VideoProcessor(
     private fun applyCenterCrop(frame: Mat, targetRatio: Float): Mat {
         val srcWidth = frame.cols()
         val srcHeight = frame.rows()
-        val srcRatio = srcWidth.toFloat() / srcHeight
         
-        // Calculate crop dimensions
-        val (cropWidth, cropHeight) = if (srcRatio > targetRatio) {
-            // Source is wider than target - crop width
-            val h = srcHeight
-            val w = (h * targetRatio).toInt()
-            Pair(w, h)
-        } else {
-            // Source is taller than target - crop height
-            val w = srcWidth
-            val h = (w / targetRatio).toInt()
-            Pair(w, h)
-        }
+        // Calculate crop dimensions (shared with the MFSR path)
+        val (cropWidth, cropHeight) = TransformMath.centerCropSize(
+            srcWidth, srcHeight, targetRatio
+        )
         
         // Ensure even dimensions for encoder compatibility
         val finalCropWidth = (cropWidth / 2) * 2
         val finalCropHeight = (cropHeight / 2) * 2
         
         // Calculate center position
-        val x = ((srcWidth - finalCropWidth) / 2).coerceAtLeast(0)
-        val y = ((srcHeight - finalCropHeight) / 2).coerceAtLeast(0)
+        val (x, y) = TransformMath.centerCropOrigin(
+            srcWidth, srcHeight, finalCropWidth, finalCropHeight
+        )
         
         // Apply submat crop
         return if (finalCropWidth < srcWidth || finalCropHeight < srcHeight) {
@@ -184,13 +179,14 @@ class VideoProcessor(
     // ==========================================================================
 
     /**
-     * Interactive / single-frame path (preview, still export).
+     * Causal fallback path (used when the two-pass render plan is unavailable).
      *
      * Frames arrive one at a time, so the smoothing is causal and the crop is a
-     * fixed conservative budget. The video render uses [buildRenderPlan] instead:
+     * fixed conservative budget. The video render normally uses [buildRenderPlan]:
      * it sees the whole clip, so it can smooth with zero phase and compute the
      * exact crop. Both paths share the tracker and the geometry in
-     * stabilization/StabilizationMath.kt.
+     * stabilization/StabilizationMath.kt. A still export is left untouched (see
+     * the stillExportMode guard below).
      */
     private fun applyStabilization(frame: Mat, frameIndex: Int): Mat {
         if (frame.empty() || model.isStabilized.value != true) return frame
@@ -205,7 +201,7 @@ class VideoProcessor(
 
         val cx = frame.cols() / 2.0
         val cy = frame.rows() / 2.0
-        val anchor = model.alignToFirstFrame.value ?: true
+        val anchor = model.alignToFirstFrame.value ?: false
         val window = model.stabilizationSmoothing.value?.coerceIn(5, 200) ?: 60
         val maxCrop = userCropBudget()
 
@@ -252,7 +248,7 @@ class VideoProcessor(
         renderHeight: Int,
         onAnalysisProgress: ((Int, Int) -> Unit)? = null
     ): RenderStabilizationPlan? {
-        val anchor = model.alignToFirstFrame.value ?: true
+        val anchor = model.alignToFirstFrame.value ?: false
         val window = model.stabilizationSmoothing.value?.coerceIn(5, 200) ?: 60
         val maxCrop = userCropBudget()
 
@@ -378,9 +374,21 @@ class VideoProcessor(
                 stabilizationMaskSource = source.nativeObj
                 processed
             } else {
+                // The mask is authored at the full input resolution while analysis
+                // frames are downscaled to ANALYSIS_WIDTH. Dropping the mask on a
+                // size mismatch silently disabled mask exclusion for every source
+                // wider than the analysis width, so resize it instead. NEAREST keeps
+                // the painted region's edges.
+                val resized = Mat()
+                Imgproc.resize(
+                    processed, resized,
+                    org.opencv.core.Size(width.toDouble(), height.toDouble()),
+                    0.0, 0.0, Imgproc.INTER_NEAREST
+                )
                 processed.release()
-                stabilizationMaskSource = 0L
-                null
+                stabilizationMaskCache = resized
+                stabilizationMaskSource = source.nativeObj
+                resized
             }
         } catch (e: Exception) {
             Log.w("Stabilization", "Mask preparation failed", e)
@@ -436,17 +444,12 @@ class VideoProcessor(
         val residualPx: Double
     ) {
         fun warpAt(index: Int): Affine? = warps.getOrNull(index)
+        val frameCount: Int get() = warps.size
     }
 
     private companion object {
         /** Analysis width. 3-4x cheaper than full res, no measurable accuracy loss. */
         const val ANALYSIS_WIDTH = 960
-
-        /**
-         * Fewer output frames than this is not a video: the container reports a
-         * 0 ms duration and no player or gallery can show it.
-         */
-        const val MIN_OUTPUT_FRAMES = 2
     }
 
     /** Container duration in ms, or null when the file cannot be probed. */
@@ -465,7 +468,7 @@ class VideoProcessor(
         }
     }
 
-    fun startRendering(outputPath: String): Boolean {
+    fun startRendering(outputPath: String, frameSink: FramesConsumer? = null): Boolean {
         failureMessage = null
         val input = model.framesInput.value ?: return false
         if (input.size == 0) {
@@ -482,7 +485,11 @@ class VideoProcessor(
         var framesConsumer: FramesConsumer? = null
 
         try {
-            val trimRange = model.trimRange.value ?: Pair(1f, input.size.toFloat())
+            val defaultTrimRange = model.trimRange.value ?: Pair(1f, input.size.toFloat())
+            val trimRange = Pair(
+                renderOverrides?.trimStart ?: defaultTrimRange.first,
+                renderOverrides?.trimEnd ?: defaultTrimRange.second
+            )
 
             // THE FIX: Perfect translation of trim state to frame indices, bypassing millisecond drift
             val startFrame = (trimRange.first.toInt() - 1).coerceAtLeast(0)
@@ -522,16 +529,33 @@ class VideoProcessor(
             // Export FPS is the user's output setting. previewFps only controls
             // the live preview; it must never silently override the saved file.
             val outFps = (model.outputFps.value ?: model.previewFps.value ?: 30).coerceAtLeast(1)
-            val qualityPercent = (model.fileQuality.value ?: 50).coerceIn(1, 100)
+            val qualityPercent = (model.fileQuality.value ?: 90).coerceIn(1, 100)
 
             // Check if source is images (RGB from Android) vs video (BGR from OpenCV)
             val sourceIsImages = input is ImagesFramesInput
-            val writer = VideoWriter(outputPath, outFps, model.encodingH265.value ?: false, finalWidth, finalHeight, sourceIsImages, qualityPercent)
+            // `frameSink` turns this render into an image-sequence export: the exact
+            // same prepared frames go to the sink instead of the encoder, and all
+            // video-only stages (retime, audio mux, degeneracy) are skipped.
+            val writer = if (frameSink == null) {
+                VideoWriter(outputPath, outFps, model.encodingH265.value ?: false, finalWidth, finalHeight, sourceIsImages, qualityPercent)
+            } else null
+            val baseSink: FramesConsumer = frameSink ?: writer!!
 
-            val baseEffect = model.visualEffect.value ?: Effect.NONE
-            val isEndless = model.isEndless.value ?: false
+            val baseEffect = renderOverrides?.effect ?: model.visualEffect.value ?: Effect.NONE
+            val isEndless = renderOverrides?.endless ?: (model.isEndless.value ?: false)
             // CONVERT TO ENDLESS HERE BEFORE THE WHEN BLOCK
             val effect = if (isEndless) baseEffect.toEndless() else baseEffect
+            if (!effect.isRenderable) {
+                failureMessage = "\"${effect.friendlyName}\" is not available in this " +
+                    "build. Pick another effect."
+                Log.w("VideoProcessor", "Render refused: $failureMessage (effect=$effect)")
+                return false
+            }
+            if (effect.isStillOnly) {
+                failureMessage = "\"${effect.friendlyName}\" works on photos, not video."
+                Log.w("VideoProcessor", "Render refused: $failureMessage (effect=$effect)")
+                return false
+            }
             val frameBlending = model.frameBlending.value ?: 10
             // Input speed: keep one source frame in every N, for EVERY effect.
             // This used to be limited to Effect.NONE ("stacking filters must ingest
@@ -539,7 +563,7 @@ class VideoProcessor(
             // Super Resolution is the one deliberate exception: MFSR needs every
             // frame it can get for sub-pixel coverage, and it is rendered by
             // MFSRProcessor, not here.
-            val skipFrames = InputSpeed.strideFor(effect, model.skipFrames.value ?: 1)
+            val skipFrames = InputSpeed.strideFor(effect, renderOverrides?.inputSpeed ?: (model.skipFrames.value ?: 1))
             Log.d("VideoProcessor", "Input speed: ${skipFrames}x (effect=$effect)")
 
             // Sampling is relative to actualStartFrame, so the first frame of the
@@ -566,7 +590,7 @@ class VideoProcessor(
             } else {
                 totalFramesToProcess
             }
-            if (plannedOutputFrames < MIN_OUTPUT_FRAMES) {
+            if (plannedOutputFrames < RenderOutput.MIN_FRAMES) {
                 failureMessage = if (effect.usesStackWindow) {
                     // Report the REQUESTED intensity: the window was clamped down
                     // to the delivered count precisely because it could not fill.
@@ -587,7 +611,10 @@ class VideoProcessor(
             // open (no finish()) so the caller can add the audio mux and gallery
             // write it performs after startRendering() returns.
             val stabilizedNow = model.isStabilized.value == true
-            val hasAudioMux = (model.preserveAudio.value == true) && input is VideoFramesInput
+            val hasAudioMux = writer != null && com.dan.timelapse.eta.EtaSpecs.shouldPlanMux(
+                preserveAudio = model.preserveAudio.value == true,
+                sourceIsVideo = input is VideoFramesInput
+            )
             val etaSignature = com.dan.timelapse.eta.EtaApp.videoSignature(
                 context = context,
                 effect = effect.name,
@@ -695,34 +722,35 @@ class VideoProcessor(
             if (model.isProcessingCancelled.value == true) return false
             
             Log.d("VideoProcessor", "Using effect: $effect, isEndless: $isEndless, frameBlending: $frameBlending")
+            val blendBias = model.blendBias.value ?: 50
 
             framesConsumer = when (effect) {
                 Effect.ENDLESS_MEDIAN_STACK -> {
-                    val filter = EndlessMedianFramesFilter(context, height >= 2160, writer)
+                    val filter = EndlessMedianFramesFilter(context, height >= 2160, baseSink)
                     filter.onBusyStateChanged = onBusyStateChanged
                     filter.onProgressWithStatus = onProgressWithStatus
                     filter.totalInputFrames = totalFramesToProcess // DIRECT ACCESS. NO REFLECTION.
                     filter
                 }
-                Effect.ENDLESS_AVERAGE -> EndlessAverageFramesFilter(writer)
-                Effect.ENDLESS_AVERAGE_WEIGHTED_FOR_LAST -> EndlessAverageWeightedForLastFramesFilter(writer)
-                Effect.ENDLESS_AVERAGE_WEIGHTED_FOR_LIGHT -> EndlessAverageWeightedForLightFramesFilter(writer)
-                Effect.ENDLESS_LIGHTEST_PIXELS -> EndlessLightestPixelsFramesFilter(writer)
-                Effect.ENDLESS_ADD -> EndlessAddFramesFilter(writer)
-                Effect.ENDLESS_DARKEST_PIXELS -> EndlessDarkestPixelsFramesFilter(writer)
-                Effect.ENDLESS_MOTION_EXTRACTION -> EndlessCumulativeMotionFramesFilter(writer)
+                Effect.ENDLESS_AVERAGE -> EndlessAverageFramesFilter(baseSink)
+                Effect.ENDLESS_AVERAGE_WEIGHTED_FOR_LAST -> EndlessAverageWeightedForLastFramesFilter(blendBias, baseSink)
+                Effect.ENDLESS_AVERAGE_WEIGHTED_FOR_LIGHT -> EndlessAverageWeightedForLightFramesFilter(blendBias, baseSink)
+                Effect.ENDLESS_LIGHTEST_PIXELS -> EndlessLightestPixelsFramesFilter(baseSink)
+                Effect.ENDLESS_ADD -> EndlessAddFramesFilter(baseSink)
+                Effect.ENDLESS_DARKEST_PIXELS -> EndlessDarkestPixelsFramesFilter(baseSink)
+                Effect.ENDLESS_MOTION_EXTRACTION -> EndlessCumulativeMotionFramesFilter(baseSink)
 
-                Effect.AVERAGE -> AverageFramesFilter(effectiveFrameBlending, writer)
-                Effect.AVERAGE_WEIGHTED_FOR_LAST -> AverageWeightedForLastFramesFilter(effectiveFrameBlending, writer)
-                Effect.AVERAGE_WEIGHTED_FOR_LIGHT -> AverageWeightedForLightFramesFilter(effectiveFrameBlending, writer)
-                Effect.LIGHTEST_PIXELS -> LightestPixelsFramesFilter(effectiveFrameBlending, writer)
-                Effect.ADD -> AddFramesFilter(effectiveFrameBlending, writer)
-                Effect.HDR -> HDRFramesFilter(effectiveFrameBlending, writer)
-                Effect.TRANSITION -> TransitionFramesFilter(effectiveFrameBlending, writer)
-                Effect.DARKEST_PIXELS -> DarkestPixelsFramesFilter(effectiveFrameBlending, writer)
-                Effect.MOTION_EXTRACTION -> MotionExtractionWindowFramesFilter(effectiveFrameBlending, writer)
-                Effect.MEDIAN_STACK -> MedianFramesFilter(effectiveFrameBlending, true, writer)
-                else -> writer
+                Effect.AVERAGE -> AverageFramesFilter(effectiveFrameBlending, baseSink)
+                Effect.AVERAGE_WEIGHTED_FOR_LAST -> AverageWeightedForLastFramesFilter(effectiveFrameBlending, blendBias, baseSink)
+                Effect.AVERAGE_WEIGHTED_FOR_LIGHT -> AverageWeightedForLightFramesFilter(effectiveFrameBlending, blendBias, baseSink)
+                Effect.LIGHTEST_PIXELS -> LightestPixelsFramesFilter(effectiveFrameBlending, baseSink)
+                Effect.ADD -> AddFramesFilter(effectiveFrameBlending, baseSink)
+                Effect.HDR -> HDRFramesFilter(effectiveFrameBlending, baseSink)
+                Effect.TRANSITION -> TransitionFramesFilter(effectiveFrameBlending, baseSink)
+                Effect.DARKEST_PIXELS -> DarkestPixelsFramesFilter(effectiveFrameBlending, baseSink)
+                Effect.MOTION_EXTRACTION -> MotionExtractionWindowFramesFilter(effectiveFrameBlending, baseSink)
+                Effect.MEDIAN_STACK -> MedianFramesFilter(effectiveFrameBlending, true, baseSink)
+                else -> baseSink
             }
 
             // HARD RESET: Flush stale state from previous video renders
@@ -756,10 +784,7 @@ class VideoProcessor(
             var emaMsPerFrame = 0.0 // Smoothed average ms per frame
             var lastFrameEndTime = 0L // Timestamp when previous frame finished
             var firstFrameStartTime = 0L // When the first frame actually starts processing
-            var frameStartTime = System.currentTimeMillis() // Per-frame start for watchdog
-            
-            lastSeenFrameForPadding?.release()
-            lastSeenFrameForPadding = null
+            var frameStartTime: Long
 
             // Start single global watchdog thread (replaces per-frame Thread allocation)
             isRendering = true
@@ -822,7 +847,8 @@ class VideoProcessor(
                 // backstop for a provider that cannot, and it uses the SAME rule:
                 // a stride relative to actualStartFrame, so the first frame is kept.
                 if (!InputSpeed.keeps(index - actualStartFrame, skipFrames)) {
-                    frame.release() // Free the memory instantly
+                    // The provider releases the delivered frame itself (framesinput
+                    // contract); releasing it here would be a double release.
                     return@forEachFrame true // Continue to next frame WITHOUT processing
                 }
                 
@@ -853,36 +879,36 @@ class VideoProcessor(
                                 val warp = plan.warpAt(stabilizationOrdinal)
                                 stabilizationOrdinal++
                                 if (warp != null) {
-                                    warpFrame(processedFrame!!, warp)
+                                    warpFrame(processedFrame, warp)
                                 } else {
                                     if (!warpExhaustedLogged) {
                                         warpExhaustedLogged = true
                                         Log.w("VideoProcessor",
                                             "No stabilization warp for ordinal $stabilizationOrdinal " +
-                                            "— the analysis pass produced fewer states than the " +
-                                            "render consumes. Remaining frames render unstabilized.")
+                                            "of ${plan.frameCount} — the analysis pass produced fewer " +
+                                            "states than the render consumes. Remaining frames render unstabilized.")
                                     }
-                                    processedFrame!!
+                                    processedFrame
                                 }
                             } else {
-                                applyStabilization(processedFrame!!, index - actualStartFrame)
+                                applyStabilization(processedFrame, index - actualStartFrame)
                             }
-                            if (stabilized.nativeObj != processedFrame!!.nativeObj) {
-                                processedFrame!!.release()
+                            if (stabilized.nativeObj != processedFrame.nativeObj) {
+                                processedFrame.release()
                             }
                             processedFrame = stabilized
 
                             // 3. Final Resize 
                             // For "None" filter + Crop: If dimensions perfectly match after crop, SKIP Imgproc.resize
                             // This stops OpenCV's interpolation from subtly altering the contrast.
-                            if (effect == Effect.NONE && processedFrame!!.cols() == finalWidth && processedFrame!!.rows() == finalHeight) {
-                                finalFrame = processedFrame!!.clone()
+                            if (effect == Effect.NONE && processedFrame.cols() == finalWidth && processedFrame.rows() == finalHeight) {
+                                finalFrame = processedFrame.clone()
                             } else {
                                 finalFrame = Mat()
                                 // Downscaling (e.g. 1080p -> 720p) must use INTER_AREA;
                                 // INTER_LINEAR aliases fine detail.
-                                val downscaling = finalWidth < processedFrame!!.cols() ||
-                                    finalHeight < processedFrame!!.rows()
+                                val downscaling = finalWidth < processedFrame.cols() ||
+                                    finalHeight < processedFrame.rows()
                                 Imgproc.resize(
                                     processedFrame,
                                     finalFrame,
@@ -893,19 +919,15 @@ class VideoProcessor(
                                 )
                             }
                             
-                            processedFrame!!.release()
+                            processedFrame.release()
                             processedFrame = null
                         }
 
                         Log.d("VideoProcessor", "FEEDING FRAME to consumer: encodedCount=$encodedFrameCount")
                         framesConsumer?.consume(encodedFrameCount, finalFrame!!)
                         Log.d("VideoProcessor", "FRAME CONSUMED: encodedCount=$encodedFrameCount")
-                        // Save a safe clone of the very last frame in case we need to pad the video
-                        lastSeenFrameForPadding?.release()
-                        lastSeenFrameForPadding = finalFrame!!.clone()
-                        
                         encodedFrameCount++
-                        finalFrame!!.release()
+                        finalFrame?.release()
                         finalFrame = null
                         
                         framesProcessed++
@@ -1009,6 +1031,7 @@ class VideoProcessor(
             
             // 2. TIMESTAMPS OVERRIDE: The Canvas encoder writes timestamps based on CPU wall-clock time.
             // We must strictly retime the file so it plays at a perfect target FPS regardless of render time.
+            if (writer != null) {
             job?.let {
                 it.beginPhase(
                     com.dan.timelapse.eta.EtaPhase.RETIME,
@@ -1024,63 +1047,91 @@ class VideoProcessor(
                 
                 if (originalFile.exists() && originalFile.length() > 0) {
                     originalFile.renameTo(java.io.File(tempPath))
-                    
-                    val extractor = android.media.MediaExtractor()
-                    extractor.setDataSource(tempPath)
-                    var videoTrackIndex = -1
-                    
-                    for (i in 0 until extractor.trackCount) {
-                        if (extractor.getTrackFormat(i).getString(android.media.MediaFormat.KEY_MIME)?.startsWith("video/") == true) {
-                            videoTrackIndex = i
-                            break
+
+                    var extractor: android.media.MediaExtractor? = null
+                    var muxer: android.media.MediaMuxer? = null
+                    try {
+                        extractor = android.media.MediaExtractor()
+                        extractor.setDataSource(tempPath)
+                        var videoTrackIndex = -1
+
+                        for (i in 0 until extractor.trackCount) {
+                            if (extractor.getTrackFormat(i).getString(android.media.MediaFormat.KEY_MIME)?.startsWith("video/") == true) {
+                                videoTrackIndex = i
+                                break
+                            }
                         }
-                    }
-                    
-                    if (videoTrackIndex >= 0) {
-                        extractor.selectTrack(videoTrackIndex)
-                        val format = extractor.getTrackFormat(videoTrackIndex)
-                        
-                        val muxer = android.media.MediaMuxer(outputPath, android.media.MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-                        val outTrack = muxer.addTrack(format)
-                        muxer.start()
-                        
-                        // Buffer size 10MB to safely hold 4K frames
-                        val rawBufferSize = try { format.getInteger(android.media.MediaFormat.KEY_MAX_INPUT_SIZE) } catch(e: Exception) { 0 }
-                        val safeBufferSize = if (rawBufferSize <= 0) 1024 * 1024 * 10 else rawBufferSize
-                        
-                        val buffer = java.nio.ByteBuffer.allocateDirect(safeBufferSize)
-                        val bufferInfo = android.media.MediaCodec.BufferInfo()
-                        
-                        var newFrameIndex = 0L
-                        val frameDurationUs = 1000000L / outFps
-                        
-                        // THE FIX: Clamp to actual encoded frame count (trimmed range)
-                        val targetFrameCount = encodedFrameCount
-                        
-                        while (newFrameIndex < targetFrameCount) {
-                            val size = extractor.readSampleData(buffer, 0)
-                            if (size < 0) break
-                            
-                            bufferInfo.size = size
-                            bufferInfo.offset = 0
-                            bufferInfo.flags = extractor.sampleFlags
-                            // FORCE PERFECT TIMESTAMPS
-                            bufferInfo.presentationTimeUs = newFrameIndex * frameDurationUs
-                            
-                            muxer.writeSampleData(outTrack, buffer, bufferInfo)
-                            
-                            newFrameIndex++
-                            extractor.advance()
+
+                        if (videoTrackIndex >= 0) {
+                            extractor.selectTrack(videoTrackIndex)
+                            val format = extractor.getTrackFormat(videoTrackIndex)
+
+                            muxer = android.media.MediaMuxer(outputPath, android.media.MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                            val outTrack = muxer.addTrack(format)
+                            muxer.start()
+
+                            // Buffer size 10MB to safely hold 4K frames
+                            val rawBufferSize = try { format.getInteger(android.media.MediaFormat.KEY_MAX_INPUT_SIZE) } catch(e: Exception) { 0 }
+                            val safeBufferSize = if (rawBufferSize <= 0) 1024 * 1024 * 10 else rawBufferSize
+
+                            val buffer = java.nio.ByteBuffer.allocateDirect(safeBufferSize)
+                            val bufferInfo = android.media.MediaCodec.BufferInfo()
+
+                            var newFrameIndex = 0L
+                            val frameDurationUs = 1000000L / outFps
+
+                            // Clamp to what the writer actually muxed. `encodedFrameCount`
+                            // counts frames fed INTO the consumer, but Transition emits
+                            // 1 + (N-1)*window samples, so using the input count truncated
+                            // Transition renders to ~10% of their length.
+                            val targetFrameCount =
+                                if (writer.framesWritten > 0) writer.framesWritten else encodedFrameCount
+
+                            while (newFrameIndex < targetFrameCount) {
+                                val size = extractor.readSampleData(buffer, 0)
+                                if (size < 0) break
+
+                                bufferInfo.size = size
+                                bufferInfo.offset = 0
+                                // MediaExtractor and MediaCodec flags are NOT the same enum:
+                                // SAMPLE_FLAG_PARTIAL (2) collides with BUFFER_FLAG_CODEC_CONFIG (2).
+                                // Only the sync bit is meaningful here.
+                                bufferInfo.flags =
+                                    if (extractor.sampleFlags and
+                                        android.media.MediaExtractor.SAMPLE_FLAG_SYNC != 0
+                                    ) android.media.MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                                // FORCE PERFECT TIMESTAMPS
+                                bufferInfo.presentationTimeUs = newFrameIndex * frameDurationUs
+
+                                muxer.writeSampleData(outTrack, buffer, bufferInfo)
+
+                                newFrameIndex++
+                                extractor.advance()
+                            }
+
+                            muxer.stop()
+                            muxer.release()
+                            muxer = null
+                            java.io.File(tempPath).delete()
+                            Log.d("VideoProcessor", "Successfully retimed video to $outFps FPS with $targetFrameCount frames")
+                        } else {
+                            java.io.File(tempPath).renameTo(originalFile) // Revert if no video track
                         }
-                        
-                        muxer.stop()
-                        muxer.release()
-                        extractor.release()
-                        java.io.File(tempPath).delete()
-                        Log.d("VideoProcessor", "Successfully retimed video to $outFps FPS with $targetFrameCount frames")
-                    } else {
-                        extractor.release()
-                        java.io.File(tempPath).renameTo(originalFile) // Revert if no video track
+                    } finally {
+                        // Any throw from writeSampleData/stop used to leak both the
+                        // muxer (and its file descriptor) and the extractor. Same
+                        // pattern as VideoTools.fastRemuxVideoSpeed.
+                        muxer?.let { openMuxer ->
+                            try { openMuxer.stop() } catch (muxerStop: Exception) {
+                                Log.w("VideoProcessor", "muxer.stop() during retime cleanup failed", muxerStop)
+                            }
+                            try { openMuxer.release() } catch (muxerRelease: Exception) {
+                                Log.w("VideoProcessor", "muxer.release() during retime cleanup failed", muxerRelease)
+                            }
+                        }
+                        try { extractor?.release() } catch (extractorRelease: Exception) {
+                            Log.w("VideoProcessor", "extractor.release() during retime cleanup failed", extractorRelease)
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -1099,9 +1150,10 @@ class VideoProcessor(
             if (model.isProcessingCancelled.value != true) {
                 val producedFrames = writer.framesWritten
                 val durationMs = videoDurationMs(outputPath)
-                if (producedFrames < MIN_OUTPUT_FRAMES || (durationMs != null && durationMs <= 0L)) {
-                    failureMessage = "Nothing was saved: the render produced " +
-                        "$producedFrames frame(s)" +
+                val fileLength = java.io.File(outputPath).length()
+                val rejection = RenderOutput.rejectionReason(producedFrames, durationMs, fileLength)
+                if (rejection != null) {
+                    failureMessage = "Nothing was saved: $rejection" +
                         (durationMs?.let { " / $it ms" } ?: "") +
                         ". Lower Input speed or Intensity."
                     Log.e("VideoProcessor", "Degenerate output rejected: $failureMessage")
@@ -1110,6 +1162,7 @@ class VideoProcessor(
                 }
                 Log.d("VideoProcessor", "Output verified: $producedFrames frames, ${durationMs ?: -1} ms")
             }
+            } // writer != null: retime, mux and degeneracy are video-only stages
 
             return true
         } catch(e: Exception) {
@@ -1126,15 +1179,29 @@ class VideoProcessor(
                 Log.e("VideoProcessor", "Error stopping framesConsumer in finally", e)
             }
             
-            lastSeenFrameForPadding?.release()
-            lastSeenFrameForPadding = null
-            
             // FIX: Release the WakeLock when rendering finishes
             if (wakeLock.isHeld) wakeLock.release()
         }
     }
 
-    suspend fun renderHighResSnapshot(targetFrameIndex: Int, outputFile: java.io.File): Boolean {
+    /**
+     * The app's frames are RGB end-to-end (BitmapFactory / Utils.matToBitmap
+     * convention). The DNG writer and Imgcodecs.imwrite both expect BGR, so
+     * convert once per still write. JPEG keeps RGB because it goes through
+     * Bitmap.compress via Utils.matToBitmap.
+     */
+    private fun toBgrForWriting(rgb: Mat): Mat {
+        if (rgb.channels() != 3) return rgb
+        val bgr = Mat()
+        Imgproc.cvtColor(rgb, bgr, Imgproc.COLOR_RGB2BGR)
+        return bgr
+    }
+
+    suspend fun renderHighResSnapshot(
+        targetFrameIndex: Int,
+        outputFile: java.io.File,
+        requestedFormat: ImageOutputFormat? = null
+    ): Boolean {
         val input = model.framesInput.value ?: return false
         var capturedMat: org.opencv.core.Mat? = null
 
@@ -1150,23 +1217,35 @@ class VideoProcessor(
                 override fun getWindowSize(): Int = 0
             }
 
-            val baseEffect = model.visualEffect.value ?: Effect.NONE
-            val isEndless = model.isEndless.value == true
+            val baseEffect = renderOverrides?.effect ?: model.visualEffect.value ?: Effect.NONE
+            val isEndless = renderOverrides?.endless ?: (model.isEndless.value == true)
             val effect = if (isEndless) baseEffect.toEndless() else baseEffect
+            if (!effect.isRenderable) {
+                failureMessage = "\"${effect.friendlyName}\" is not available in this " +
+                    "build. Pick another effect."
+                Log.w("VideoProcessor", "Still export refused: $failureMessage (effect=$effect)")
+                return false
+            }
+            if (effect.isStillOnly) {
+                failureMessage = "\"${effect.friendlyName}\" is rendered by the Clean Stack path."
+                Log.w("VideoProcessor", "Still export refused: $failureMessage (effect=$effect)")
+                return false
+            }
             val frameBlending = model.frameBlending.value ?: 10
+            val blendBias = model.blendBias.value ?: 50
 
             val framesConsumer = when (effect) {
                 Effect.ENDLESS_AVERAGE -> EndlessAverageFramesFilter(snapshotConsumer)
-                Effect.ENDLESS_AVERAGE_WEIGHTED_FOR_LAST -> EndlessAverageWeightedForLastFramesFilter(snapshotConsumer)
-                Effect.ENDLESS_AVERAGE_WEIGHTED_FOR_LIGHT -> EndlessAverageWeightedForLightFramesFilter(snapshotConsumer)
+                Effect.ENDLESS_AVERAGE_WEIGHTED_FOR_LAST -> EndlessAverageWeightedForLastFramesFilter(blendBias, snapshotConsumer)
+                Effect.ENDLESS_AVERAGE_WEIGHTED_FOR_LIGHT -> EndlessAverageWeightedForLightFramesFilter(blendBias, snapshotConsumer)
                 Effect.ENDLESS_LIGHTEST_PIXELS -> EndlessLightestPixelsFramesFilter(snapshotConsumer)
                 Effect.ENDLESS_ADD -> EndlessAddFramesFilter(snapshotConsumer)
                 Effect.ENDLESS_DARKEST_PIXELS -> EndlessDarkestPixelsFramesFilter(snapshotConsumer)
                 Effect.ENDLESS_MOTION_EXTRACTION -> EndlessCumulativeMotionFramesFilter(snapshotConsumer)
 
                 Effect.AVERAGE -> AverageFramesFilter(frameBlending, snapshotConsumer)
-                Effect.AVERAGE_WEIGHTED_FOR_LAST -> AverageWeightedForLastFramesFilter(frameBlending, snapshotConsumer)
-                Effect.AVERAGE_WEIGHTED_FOR_LIGHT -> AverageWeightedForLightFramesFilter(frameBlending, snapshotConsumer)
+                Effect.AVERAGE_WEIGHTED_FOR_LAST -> AverageWeightedForLastFramesFilter(frameBlending, blendBias, snapshotConsumer)
+                Effect.AVERAGE_WEIGHTED_FOR_LIGHT -> AverageWeightedForLightFramesFilter(frameBlending, blendBias, snapshotConsumer)
                 Effect.LIGHTEST_PIXELS -> LightestPixelsFramesFilter(frameBlending, snapshotConsumer)
                 Effect.ADD -> AddFramesFilter(frameBlending, snapshotConsumer)
                 Effect.HDR -> HDRFramesFilter(frameBlending, snapshotConsumer)
@@ -1185,7 +1264,11 @@ class VideoProcessor(
 
             framesConsumer.start()
 
-            val trimRange = model.trimRange.value ?: Pair(1f, input.size.toFloat())
+            val defaultTrimRange = model.trimRange.value ?: Pair(1f, input.size.toFloat())
+            val trimRange = Pair(
+                renderOverrides?.trimStart ?: defaultTrimRange.first,
+                renderOverrides?.trimEnd ?: defaultTrimRange.second
+            )
             // trimRange is 1-based, convert to 0-based (same for images and video).
             val trimStartFrame = trimRange.first.toInt().coerceAtLeast(1) - 1
             val trimEndFrame = trimRange.second.toInt().coerceAtLeast(1) - 1
@@ -1194,12 +1277,17 @@ class VideoProcessor(
 
             // An explicitly picked frame wins over the trim range. If it lies
             // outside the trim, scan just enough frames for the stack to fill
-            // instead of producing an empty bitmap.
-            val startFrame = if (targetFrame in trimStartFrame..trimEndFrame) {
-                trimStartFrame
-            } else {
-                (targetFrame - framesConsumer.getWindowSize().coerceAtLeast(1) + 1).coerceAtLeast(0)
-            }
+            // instead of producing an empty bitmap. An in-trim pick near the trim
+            // START has the same problem: a 30-frame window at trim frame 3 used to
+            // see only 3 frames and emit nothing, so the scan may start a few frames
+            // before the trim start (harmless: the exported still is still the picked
+            // frame, and the window is a stack, not a range).
+            val startFrame = StillStackWindow.startFrame(
+                trimStartFrame = trimStartFrame,
+                trimEndFrame = trimEndFrame,
+                targetFrame = targetFrame,
+                windowFrames = framesConsumer.stackingWindowFrames
+            )
             val actualStartFrame = minOf(startFrame, targetFrame)
             val actualEndFrame = targetFrame
 
@@ -1210,7 +1298,7 @@ class VideoProcessor(
             input.forEachFrame(start = actualStartFrame, progress = { current, total ->
                 val percent = if (total > 0) ((current.toFloat() / total) * 100).toInt() else 0
                 model.updateRenderProgress(percent)
-            }) { index, total, frame ->
+            }) { index, _, frame ->
                 if (index > actualEndFrame) return@forEachFrame false
                 
                 val isStackingEffect = effect != Effect.NONE
@@ -1232,21 +1320,85 @@ class VideoProcessor(
             }
             framesConsumer.stop(false)
             
-            // Legacy Bitmap Conversion & Save
+            // Legacy Bitmap Conversion & Save. The Finish screen chooses the
+            // format; a DNG is written straight from the Mat, PNG/TIFF keep 8-bit
+            // (this path has no 16-bit source), and JPEG stays bit-identical to
+            // the old Bitmap.compress output.
             capturedMat?.let { mat ->
-                val bmp = android.graphics.Bitmap.createBitmap(mat.cols(), mat.rows(), android.graphics.Bitmap.Config.ARGB_8888)
-                org.opencv.android.Utils.matToBitmap(mat, bmp)
-
-                // applyEffects() already applied the TransformState rotation to the
-                // Mat. Rotating the bitmap again here exported 90/180/270-degree
-                // stills upside down or sideways.
-                java.io.FileOutputStream(outputFile).use { out ->
-                    bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 100, out)
+                val format = requestedFormat ?: ImageOutputFormat.fromExtension(outputFile.extension)
+                val saved = when (format) {
+                    ImageOutputFormat.DNG -> {
+                        // Frames are RGB; the DNG writer and Imgcodecs both read
+                        // BGR (dng_writer.cpp reads src[x*3+2] as red).
+                        val bgr = toBgrForWriting(mat)
+                        try {
+                            val error = RawDecoder.writeDng(
+                                outputFile.absolutePath, bgr,
+                                model.framesInput.value?.rawMetadataSource
+                            )
+                            if (error != null) {
+                                Log.e("VideoProcessor", "DNG write failed: $error")
+                            } else {
+                                // The Finish screen displays a DNG through a sibling JPEG
+                                // (BitmapFactory has no DNG decoder).
+                                ImageFormatConverter.writePreview(bgr, outputFile)
+                            }
+                            error == null && outputFile.exists() && outputFile.length() > 0L
+                        } finally {
+                            if (bgr !== mat) bgr.release()
+                        }
+                    }
+                    ImageOutputFormat.PNG -> {
+                        val bgr = toBgrForWriting(mat)
+                        val params = org.opencv.core.MatOfInt(
+                            Imgcodecs.IMWRITE_PNG_COMPRESSION, 3
+                        )
+                        try {
+                            Imgcodecs.imwrite(outputFile.absolutePath, bgr, params)
+                        } finally {
+                            params.release()
+                            if (bgr !== mat) bgr.release()
+                        }
+                    }
+                    ImageOutputFormat.TIFF -> {
+                        val bgr = toBgrForWriting(mat)
+                        val params = org.opencv.core.MatOfInt(
+                            Imgcodecs.IMWRITE_TIFF_COMPRESSION, 1
+                        )
+                        try {
+                            val ok = Imgcodecs.imwrite(outputFile.absolutePath, bgr, params)
+                            // BitmapFactory has no TIFF decoder, so the Finish screen
+                            // displayed "Could not load rendered image" for a perfectly
+                            // valid TIFF. Write the sibling preview it looks for, like
+                            // the DNG branch does.
+                            if (ok) ImageFormatConverter.writePreview(bgr, outputFile)
+                            ok
+                        } finally {
+                            params.release()
+                            if (bgr !== mat) bgr.release()
+                        }
+                    }
+                    ImageOutputFormat.JPEG, ImageOutputFormat.AUTO, null -> {
+                        val bmp = android.graphics.Bitmap.createBitmap(
+                            mat.cols(), mat.rows(), android.graphics.Bitmap.Config.ARGB_8888
+                        )
+                        try {
+                            org.opencv.android.Utils.matToBitmap(mat, bmp)
+                            // applyEffects() already applied the TransformState rotation to the
+                            // Mat. Rotating the bitmap again here exported 90/180/270-degree
+                            // stills upside down or sideways.
+                            java.io.FileOutputStream(outputFile).use { out ->
+                                bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 100, out)
+                            }
+                            true
+                        } finally {
+                            bmp.recycle()
+                        }
+                    }
                 }
-                bmp.recycle()
                 mat.release()
-                return true
-                }
+                return saved
+            }
 
         } catch (e: Exception) {
             Log.e("VideoProcessor", "Deep render failed", e)

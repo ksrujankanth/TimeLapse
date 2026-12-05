@@ -1,16 +1,26 @@
 package com.dan.timelapse.screens
 
+import android.annotation.SuppressLint
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import android.widget.PopupMenu
 import androidx.lifecycle.Observer
+import androidx.lifecycle.lifecycleScope
 import com.dan.timelapse.Effect
 import com.dan.timelapse.MainActivity
 import com.dan.timelapse.MainViewModel
 import com.dan.timelapse.R
+import com.dan.timelapse.VideoProcessor
 import com.dan.timelapse.databinding.TrayFinishBinding
+import com.dan.timelapse.export.ProcessedFrameSink
+import com.dan.timelapse.framesinput.ImagesFramesInput
+import com.dan.timelapse.output.ImageOutputFormat
+import com.dan.timelapse.utils.InputSpeed
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class FinishFragment : AppFragment() {
 
@@ -54,6 +64,9 @@ class FinishFragment : AppFragment() {
         model.selectedFramePositionMs.observe(viewLifecycleOwner) {
             updateImageHelperText()
         }
+        model.imageOutputFormat.observe(viewLifecycleOwner) {
+            updateImageHelperText()
+        }
 
         // Observe all video settings for dynamic subtext
         model.resolution.observe(viewLifecycleOwner) { updateHelperText() }
@@ -65,6 +78,11 @@ class FinishFragment : AppFragment() {
         
         // Disable video buttons for MFSR (image-only output)
         model.visualEffect.observe(viewLifecycleOwner) {
+            updateView(model.isSaveReady.value == true)
+        }
+        // The still section works from the current preview, so it must refresh when
+        // media is loaded rather than only when a render finishes.
+        model.framesInput.observe(viewLifecycleOwner) {
             updateView(model.isSaveReady.value == true)
         }
     }
@@ -83,20 +101,23 @@ class FinishFragment : AppFragment() {
         binding.btnSaveVideoGallery.setOnClickListener {
             if (model.isSaveReady.value == true) {
                 model.saveVideoToGallery(model.getFormattedExportName("mp4"))
-                showToast("Saving video to device...")
+                showToast(getString(R.string.toast_saving_video))
             }
         }
 
         // Video Settings Button (20%)
-        binding.btnVideoSettings.setOnClickListener { view ->
-            showVideoSettingsMenu(view)
+        binding.btnVideoSettings.setOnClickListener {
+            showVideoSettingsSheet()
         }
 
         // Share Image Button (60%)
         binding.btnShareImage.setOnClickListener {
-            if (model.isFullResExportEnabled.value == true) {
+            val format = model.resolvedImageOutputFormat()
+            val needsRender = model.isFullResExportEnabled.value == true ||
+                (format != ImageOutputFormat.JPEG && model.getProcessedImageFile() == null)
+            if (needsRender) {
                 model.pendingFullResAction = "SHARE"
-                showToast("Rendering full resolution image...")
+                showToast(getString(R.string.toast_rendering_fullres))
                 model.triggerFullResRender()
             } else {
                 // Prefer the actual rendered image on disk (MFSR output or a previous
@@ -107,103 +128,388 @@ class FinishFragment : AppFragment() {
                     (requireActivity() as? MainActivity)?.shareFileUri(renderedImage)
                 } else {
                     val bitmap = activity?.getRenderedVideoFrame() ?: activity?.getCurrentPreviewBitmap()
-                    bitmap?.let { activity?.shareImage(it) } ?: showToast("No image available")
+                    bitmap?.let { activity?.shareImage(it) } ?: showToast(getString(R.string.toast_no_image))
                 }
             }
         }
 
         // Save Image to Gallery Button (20%)
         binding.btnSaveImageGallery.setOnClickListener {
-            if (model.isFullResExportEnabled.value == true) {
+            val format = model.resolvedImageOutputFormat()
+            val needsRender = model.isFullResExportEnabled.value == true ||
+                (format != ImageOutputFormat.JPEG && model.getProcessedImageFile() == null)
+            if (needsRender) {
                 model.pendingFullResAction = "SAVE"
-                showToast("Rendering full resolution image...")
+                showToast(getString(R.string.toast_rendering_fullres))
                 model.triggerFullResRender()
             } else {
-                val imageName = model.getFormattedExportName("jpg")
                 val renderedImage = model.getProcessedImageFile()
                 if (renderedImage != null) {
+                    val imageName = model.getFormattedExportName(renderedImage.extension)
                     model.saveFileToGalleryAsImage(renderedImage, imageName)
-                    showToast("Saving image to device...")
+                    showToast(getString(R.string.toast_saving_image))
                 } else {
+                    // This branch has no rendered Mat, so it can only encode the
+                    // 8-bit preview bitmap. JPEG is the honest format for that.
+                    val imageName = model.getFormattedExportName("jpg")
                     val bitmap = activity?.getRenderedVideoFrame() ?: activity?.getCurrentPreviewBitmap()
                     bitmap?.let {
                         model.saveImageToGallery(it, imageName)
-                        showToast("Saving image to device...")
-                    } ?: showToast("No image available")
+                        showToast(getString(R.string.toast_saving_image))
+                    } ?: showToast(getString(R.string.toast_no_image))
                 }
             }
         }
 
-        // Image Settings Button (20%)
+        // Image Settings Button (20%): Save format + frame picker
         binding.btnImageSettings.setOnClickListener {
-            (requireActivity() as? MainActivity)?.enterFrameSelectionMode()
+            showImageSettingsSheet()
         }
     }
 
-    private fun showVideoSettingsMenu(anchor: View) {
-        val popup = PopupMenu(requireContext(), anchor)
-        popup.menuInflater.inflate(R.menu.menu_finish_video_settings, popup.menu)
-        
-        // Update H.265 toggle state
-        popup.menu.findItem(R.id.menu_h265)?.isChecked = model.encodingH265.value == true
-        popup.menu.findItem(R.id.menu_advanced)?.isChecked =
-            binding.panelAdvancedVideo.visibility == View.VISIBLE
-        
-        // Update resolution selection
-        val currentRes = model.resolution.value
-        when (currentRes) {
-            com.dan.timelapse.utils.Settings.RES_720P -> popup.menu.findItem(R.id.menu_res_720p)?.isChecked = true
-            com.dan.timelapse.utils.Settings.RES_1080P -> popup.menu.findItem(R.id.menu_res_1080p)?.isChecked = true
-            com.dan.timelapse.utils.Settings.RES_4K -> popup.menu.findItem(R.id.menu_res_4k)?.isChecked = true
-        }
+    // The sheet owns the layout params, so there is no real parent to inflate against.
+    @SuppressLint("InflateParams")
+    private fun showVideoSettingsSheet() {
+        val sheet = com.google.android.material.bottomsheet.BottomSheetDialog(requireContext())
+        val sheetView = layoutInflater.inflate(R.layout.dialog_video_settings, null)
+        sheet.setContentView(sheetView)
 
-        // 4K is a downscale-only cap. Hide it when the source cannot supply it.
+        val h265 = sheetView.findViewById<com.google.android.material.materialswitch.MaterialSwitch>(
+            R.id.switchH265Settings
+        )
+        val unsupported = sheetView.findViewById<android.widget.TextView>(
+            R.id.textH265SettingsUnsupported
+        )
+        val group = sheetView.findViewById<android.widget.RadioGroup>(R.id.resolutionGroup)
+        val res4k = sheetView.findViewById<com.google.android.material.radiobutton.MaterialRadioButton>(
+            R.id.res4k
+        )
+
+        val supported = model.isH265Supported.value ?: false
+        h265.isEnabled = supported
+        unsupported.visibility = if (supported) View.GONE else View.VISIBLE
+        h265.isChecked = supported && model.encodingH265.value == true
+
+        val checkedId = when (model.resolution.value) {
+            com.dan.timelapse.utils.Settings.RES_720P -> R.id.res720p
+            com.dan.timelapse.utils.Settings.RES_4K -> R.id.res4k
+            else -> R.id.res1080p
+        }
+        group.check(checkedId)
+
+        // 4K is a downscale-only cap. Disable it when the source cannot supply it.
         val input = model.framesInput.value
         val sourceLongEdge = if (input != null) maxOf(input.width, input.height) else 0
-        popup.menu.findItem(R.id.menu_res_4k)?.isEnabled = sourceLongEdge >= 3840 || input == null
-        
-        popup.setOnMenuItemClickListener { item ->
-            when (item.itemId) {
-                R.id.menu_h265 -> {
-                    item.isChecked = !item.isChecked
-                    model.setEncodingH265(item.isChecked)
-                    requestReRender("Re-encoding with ${if (item.isChecked) "H.265" else "H.264"}...")
-                    true
-                }
-                R.id.menu_res_720p -> {
-                    if (model.resolution.value != com.dan.timelapse.utils.Settings.RES_720P) {
-                        model.setResolution(com.dan.timelapse.utils.Settings.RES_720P)
-                        updateHelperText()
-                        requestReRender("Re-rendering at 720p...")
-                    }
-                    true
-                }
-                R.id.menu_res_1080p -> {
-                    if (model.resolution.value != com.dan.timelapse.utils.Settings.RES_1080P) {
-                        model.setResolution(com.dan.timelapse.utils.Settings.RES_1080P)
-                        updateHelperText()
-                        requestReRender("Re-rendering at 1080p...")
-                    }
-                    true
-                }
-                R.id.menu_res_4k -> {
-                    if (model.resolution.value != com.dan.timelapse.utils.Settings.RES_4K) {
-                        model.setResolution(com.dan.timelapse.utils.Settings.RES_4K)
-                        updateHelperText()
-                        requestReRender("Re-rendering at 4K...")
-                    }
-                    true
-                }
-                R.id.menu_advanced -> {
-                    item.isChecked = !item.isChecked
-                    binding.panelAdvancedVideo.visibility =
-                        if (item.isChecked) View.VISIBLE else View.GONE
-                    true
-                }
-                else -> false
+        val can4k = sourceLongEdge >= 3840 || input == null
+        res4k.isEnabled = can4k
+        if (!can4k && group.checkedRadioButtonId == R.id.res4k) {
+            // A 4K request cannot survive a smaller source: the renderer only
+            // downscales. Fall back to 1080p rather than leaving a disabled radio
+            // selected while the model still claims 4K.
+            model.setResolution(com.dan.timelapse.utils.Settings.RES_1080P)
+            updateHelperText()
+            group.check(R.id.res1080p)
+        }
+
+        // Set the listeners after the initial check so opening the sheet never
+        // triggers a spurious re-render.
+        h265.setOnCheckedChangeListener { _, isChecked ->
+            if (!supported) return@setOnCheckedChangeListener
+            model.setEncodingH265(isChecked)
+            sheet.dismiss()
+            requestReRender(
+                getString(
+                    if (isChecked) R.string.reencoding_h265 else R.string.reencoding_h264
+                )
+            )
+        }
+        group.setOnCheckedChangeListener { _, id ->
+            val res = when (id) {
+                R.id.res720p -> com.dan.timelapse.utils.Settings.RES_720P
+                R.id.res4k -> com.dan.timelapse.utils.Settings.RES_4K
+                else -> com.dan.timelapse.utils.Settings.RES_1080P
+            }
+            if (model.resolution.value != res) {
+                model.setResolution(res)
+                updateHelperText()
+                sheet.dismiss()
+                requestReRender(
+                    getString(
+                        R.string.rerendering_at, resolutionLabel(res)
+                    )
+                )
             }
         }
-        popup.show()
+        val advancedSwitch = sheetView.findViewById<com.google.android.material.materialswitch.MaterialSwitch>(
+            R.id.switchAdvancedSettings
+        )
+        advancedSwitch.isChecked = binding.panelAdvancedVideo.visibility == View.VISIBLE
+        advancedSwitch.setOnCheckedChangeListener { _, isChecked ->
+            binding.panelAdvancedVideo.visibility = if (isChecked) View.VISIBLE else View.GONE
+            sheet.dismiss()
+        }
+        sheetView.findViewById<com.google.android.material.button.MaterialButton>(
+            R.id.btnVideoSettingsDone
+        ).setOnClickListener { sheet.dismiss() }
+
+        sheet.show()
+    }
+
+    // The sheet owns the layout params, so there is no real parent to inflate against.
+    @SuppressLint("InflateParams")
+    private fun showImageSettingsSheet() {
+        val sheet = com.google.android.material.bottomsheet.BottomSheetDialog(requireContext())
+        val sheetView = layoutInflater.inflate(R.layout.dialog_image_settings, null)
+        sheet.setContentView(sheetView)
+
+        val group = sheetView.findViewById<android.widget.RadioGroup>(R.id.imageFormatGroup)
+        val checkedId = when (model.imageOutputFormat.value ?: ImageOutputFormat.AUTO) {
+            ImageOutputFormat.AUTO -> R.id.formatAuto
+            ImageOutputFormat.DNG -> R.id.formatDng
+            ImageOutputFormat.TIFF -> R.id.formatTiff
+            ImageOutputFormat.PNG -> R.id.formatPng
+            ImageOutputFormat.JPEG -> R.id.formatJpeg
+        }
+        group.check(checkedId)
+
+        group.setOnCheckedChangeListener { _, id ->
+            val format = when (id) {
+                R.id.formatAuto -> ImageOutputFormat.AUTO
+                R.id.formatDng -> ImageOutputFormat.DNG
+                R.id.formatTiff -> ImageOutputFormat.TIFF
+                R.id.formatPng -> ImageOutputFormat.PNG
+                else -> ImageOutputFormat.JPEG
+            }
+            sheet.dismiss()
+            (requireActivity() as? MainActivity)?.applyImageOutputFormat(format)
+        }
+        sheetView.findViewById<View>(R.id.rowPickFrame).setOnClickListener {
+            sheet.dismiss()
+            (requireActivity() as? MainActivity)?.enterFrameSelectionMode()
+        }
+        // Export all frames: available whenever an image sequence is loaded, not
+        // only for folders. Lives here (save surface), not in the Source overflow.
+        val exportRow = sheetView.findViewById<View>(R.id.rowExportFrames)
+        exportRow.visibility =
+            if (model.framesInput.value is ImagesFramesInput) View.VISIBLE else View.GONE
+        exportRow.setOnClickListener {
+            sheet.dismiss()
+            showFramesExportDialog()
+        }
+        sheetView.findViewById<com.google.android.material.button.MaterialButton>(
+            R.id.btnImageSettingsDone
+        ).setOnClickListener { sheet.dismiss() }
+
+        sheet.show()
+    }
+
+    // ── Export all frames (processed output) ────────────────────────────────
+
+    private var framesExportDialog: androidx.appcompat.app.AlertDialog? = null
+    private var framesExportObserver: Observer<Int>? = null
+
+    private fun showFramesExportDialog() {
+        if (model.isProcessing.value == true) {
+            showToast(getString(R.string.export_frames_busy))
+            return
+        }
+        val input = model.framesInput.value as? ImagesFramesInput ?: return
+        val effect = resolvedEffect()
+        val format = model.resolvedImageOutputFormat()
+        val frames = plannedOutputFrames(input, effect)
+        if (frames < 2) {
+            showToast(getString(R.string.finish_video_not_ready))
+            return
+        }
+
+        val dialogView = layoutInflater.inflate(R.layout.dialog_export_frames, null)
+        val nameField = dialogView.findViewById<android.widget.EditText>(R.id.exportFramesName)
+        val defaultName = input.name.substringBeforeLast(".")
+            .ifBlank { "frames" } + "_frames"
+        nameField.setText(defaultName)
+
+        val dims = "${model.outputWidth}×${model.outputHeight}"
+        dialogView.findViewById<android.widget.TextView>(R.id.exportFramesSummary).text =
+            resources.getQuantityString(
+                R.plurals.export_frames_summary, frames, frames, dims, format.label
+            )
+        dialogView.findViewById<android.widget.TextView>(R.id.exportFramesEstimate).text =
+            getString(R.string.export_frames_estimate, humanBytes(estimateBytes(frames, format)))
+
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.export_all_frames)
+            .setView(dialogView)
+            .setPositiveButton(R.string.export_frames_start) { _, _ ->
+                val typed = nameField.text?.toString().orEmpty()
+                val base = typed.ifBlank { defaultName }
+                startFramesExport(input, uniqueFolderName(base), format, frames)
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun resolvedEffect(): Effect {
+        val base = model.visualEffect.value ?: Effect.NONE
+        return if (model.isEndless.value == true) base.toEndless() else base
+    }
+
+    /** Output frames this render will produce, matching VideoProcessor's arithmetic. */
+    private fun plannedOutputFrames(input: ImagesFramesInput, effect: Effect): Int {
+        val last = (input.size - 1).coerceAtLeast(0)
+        val trim = model.trimRange.value ?: Pair(1f, input.size.toFloat())
+        val start = (trim.first.toInt() - 1).coerceIn(0, last)
+        val end = (trim.second.toInt() - 1).coerceIn(start, last)
+        val stride = InputSpeed.strideFor(effect, model.skipFrames.value ?: 1)
+        val delivered = InputSpeed.deliveredCount(end - start + 1, stride)
+        val window = InputSpeed.effectiveWindow(model.frameBlending.value ?: 10, delivered)
+        return if (effect.usesStackWindow) {
+            InputSpeed.windowedOutputCount(delivered, window)
+        } else {
+            delivered
+        }
+    }
+
+    /** Rough per-format estimate; the dialog says "~" because content compressibility varies. */
+    private fun estimateBytes(frames: Int, format: ImageOutputFormat): Long {
+        val px = model.outputWidth.toLong() * model.outputHeight.toLong()
+        val bytesPerPixel = when (format) {
+            ImageOutputFormat.DNG -> 6.0   // uncompressed 3×16-bit linear
+            ImageOutputFormat.TIFF -> 3.0  // uncompressed 8-bit RGB
+            ImageOutputFormat.PNG -> 2.0   // lossless, photographic content
+            else -> 0.15                   // JPEG q95
+        }
+        return (px * bytesPerPixel * frames).toLong()
+    }
+
+    private fun humanBytes(bytes: Long): String = when {
+        bytes >= 1_000_000_000L -> "%.1f GB".format(bytes / 1_000_000_000.0)
+        bytes >= 1_000_000L -> "%.0f MB".format(bytes / 1_000_000.0)
+        else -> "%.0f KB".format(bytes / 1000.0)
+    }
+
+    /** Never reuse a folder: suffix _2, _3… until the RELATIVE_PATH is unused. */
+    private fun uniqueFolderName(base: String): String {
+        val sanitized = ProcessedFrameSink.sanitize(base)
+        val resolver = requireContext().contentResolver
+        val collection = android.provider.MediaStore.Images.Media
+            .getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        for (suffix in 1..99) {
+            val candidate = if (suffix == 1) sanitized else "${sanitized}_$suffix"
+            val path = ProcessedFrameSink.relativePathFor(candidate)
+            val exists = try {
+                resolver.query(
+                    collection,
+                    arrayOf(android.provider.MediaStore.Images.Media._ID),
+                    "${android.provider.MediaStore.Images.Media.RELATIVE_PATH} = ?",
+                    arrayOf(path),
+                    null
+                )?.use { it.moveToFirst() } ?: false
+            } catch (e: Exception) {
+                false
+            }
+            if (!exists) return candidate
+        }
+        return "${sanitized}_${System.currentTimeMillis()}"
+    }
+
+    private fun startFramesExport(
+        input: ImagesFramesInput,
+        folderName: String,
+        format: ImageOutputFormat,
+        plannedFrames: Int
+    ) {
+        model.resetProcessingState()
+        val appContext = requireContext().applicationContext
+        val sink = ProcessedFrameSink(
+            context = appContext,
+            folderName = folderName,
+            format = format,
+            rawMetadataSource = input.rawMetadataSource,
+            cancelCheck = { model.isProcessingCancelled.value == true }
+        )
+        val processor = VideoProcessor(
+            model, requireActivity(), model.outputWidth, model.outputHeight
+        )
+        processor.onProgress = { current, total ->
+            val percent = if (total > 0) (current * 100 / total) else 0
+            model.updateRenderProgress(percent)
+        }
+
+        showFramesExportProgress(plannedFrames)
+        lifecycleScope.launch(Dispatchers.IO) {
+            val ok = processor.startRendering("", sink)
+            withContext(Dispatchers.Main) {
+                dismissFramesExportProgress()
+                val cancelled = model.isProcessingCancelled.value == true
+                val folder = sink.folderRelativePath()
+                when {
+                    cancelled -> showToast(
+                        resources.getQuantityString(
+                            R.plurals.export_frames_cancelled, sink.framesWritten(), sink.framesWritten()
+                        )
+                    )
+                    !ok && sink.framesWritten() == 0 -> showToast(
+                        processor.failureMessage ?: getString(R.string.finish_video_not_ready)
+                    )
+                    sink.framesFailed() > 0 -> showToast(
+                        resources.getQuantityString(
+                            R.plurals.export_frames_failed, sink.framesFailed(), sink.framesFailed()
+                        )
+                    )
+                    else -> showToast(
+                        resources.getQuantityString(
+                            R.plurals.export_frames_complete,
+                            sink.framesWritten(), sink.framesWritten(), folder
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun showFramesExportProgress(frameCount: Int) {
+        dismissFramesExportProgress()
+        if (!isAdded) return
+        val dialogView = layoutInflater.inflate(R.layout.dialog_export_frames_progress, null)
+        val bar = dialogView.findViewById<com.google.android.material.progressindicator.LinearProgressIndicator>(
+            R.id.exportFramesProgressBar
+        )
+        val percentLabel = dialogView.findViewById<android.widget.TextView>(R.id.exportFramesPercent)
+
+        val dialog = MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.export_frames_progress_title)
+            .setMessage(resources.getQuantityString(
+                R.plurals.export_frames_progress_message, frameCount, frameCount
+            ))
+            .setView(dialogView)
+            .setNegativeButton(R.string.cancel) { _, _ -> model.cancelProcessing() }
+            .setCancelable(false)
+            .create()
+        framesExportDialog = dialog
+        dialog.show()
+
+        val observer = Observer<Int> { percent ->
+            val safe = percent.coerceIn(0, 100)
+            bar.setProgressCompat(safe, true)
+            percentLabel.text = getString(R.string.export_frames_percent, safe)
+        }
+        framesExportObserver = observer
+        model.renderProgress.observe(viewLifecycleOwner, observer)
+    }
+
+    private fun dismissFramesExportProgress() {
+        framesExportObserver?.let { observer ->
+            if (isAdded) model.renderProgress.removeObserver(observer)
+        }
+        framesExportObserver = null
+        framesExportDialog?.dismiss()
+        framesExportDialog = null
+    }
+
+    private fun resolutionLabel(res: Int): String = when (res) {
+        com.dan.timelapse.utils.Settings.RES_720P -> "720p"
+        com.dan.timelapse.utils.Settings.RES_4K -> "4K"
+        else -> "1080p"
     }
 
     /**
@@ -277,11 +583,11 @@ class FinishFragment : AppFragment() {
         binding.panelAdvancedVideo.visibility = View.GONE
 
         // Bitrate slider: 1..100% of the resolution/fps-aware baseline bitrate.
-        val initialQuality = (model.fileQuality.value ?: 50).coerceIn(1, 100)
+        val initialQuality = (model.fileQuality.value ?: 90).coerceIn(1, 100)
         binding.sliderBitrate.value = initialQuality.toFloat()
-        binding.textBitrateLabel.text = "Bitrate: $initialQuality%"
+        binding.textBitrateLabel.text = getString(R.string.label_bitrate_value, initialQuality)
         binding.sliderBitrate.addOnChangeListener { _, value, _ ->
-            binding.textBitrateLabel.text = "Bitrate: ${value.toInt()}%"
+            binding.textBitrateLabel.text = getString(R.string.label_bitrate_value, value.toInt())
         }
         binding.sliderBitrate.addOnSliderTouchListener(object : com.google.android.material.slider.Slider.OnSliderTouchListener {
             override fun onStartTrackingTouch(slider: com.google.android.material.slider.Slider) {}
@@ -297,9 +603,9 @@ class FinishFragment : AppFragment() {
         binding.sliderFps.valueFrom = 1f
         binding.sliderFps.valueTo = 60f
         binding.sliderFps.value = initialFps.toFloat()
-        binding.textFpsLabel.text = "Frame Rate: $initialFps fps"
+        binding.textFpsLabel.text = getString(R.string.label_frame_rate_value, initialFps)
         binding.sliderFps.addOnChangeListener { _, value, _ ->
-            binding.textFpsLabel.text = "Frame Rate: ${value.toInt()} fps"
+            binding.textFpsLabel.text = getString(R.string.label_frame_rate_value, value.toInt())
         }
         binding.sliderFps.addOnSliderTouchListener(object : com.google.android.material.slider.Slider.OnSliderTouchListener {
             override fun onStartTrackingTouch(slider: com.google.android.material.slider.Slider) {}
@@ -317,19 +623,29 @@ class FinishFragment : AppFragment() {
     private fun updateView(isReady: Boolean) {
         val isMFSR = model.visualEffect.value == Effect.SUPER_RESOLUTION
         val videoReady = isReady && !isMFSR
+        // A still can be exported from the live preview even before a video render:
+        // the image handler already has that fallback. Gating it on videoReady hid a
+        // working action behind a disabled button.
+        val hasMedia = model.framesInput.value != null
 
-        // Update button states based on whether render is ready
+        // Let Material draw the disabled state. The old code ALSO multiplied alpha by
+        // 0.38-0.4 on top of the disabled container tint, so a disabled Share button
+        // was a barely visible smudge instead of a legible "not yet" state.
         binding.btnShareVideo.isEnabled = videoReady
-        binding.btnShareImage.isEnabled = isReady
+        binding.btnShareImage.isEnabled = hasMedia
         binding.btnSaveVideoGallery.isEnabled = videoReady
-        binding.btnSaveImageGallery.isEnabled = isReady
+        binding.btnSaveImageGallery.isEnabled = hasMedia
         binding.btnVideoSettings.isEnabled = !isMFSR
+        binding.btnShareVideo.alpha = 1f
+        binding.btnSaveVideoGallery.alpha = 1f
+        binding.btnVideoSettings.alpha = 1f
+        binding.btnShareImage.alpha = 1f
+        binding.btnSaveImageGallery.alpha = 1f
 
-        binding.btnShareVideo.alpha = if (videoReady) 1.0f else if (isMFSR) 0.38f else 0.4f
-        binding.btnSaveVideoGallery.alpha = binding.btnShareVideo.alpha
-        binding.btnVideoSettings.alpha = if (isMFSR) 0.38f else 1.0f
-        binding.btnShareImage.alpha = if (isReady) 1.0f else 0.4f
-        binding.btnSaveImageGallery.alpha = if (isReady) 1.0f else 0.4f
+        binding.tvVideoHint.visibility = if (videoReady) View.GONE else View.VISIBLE
+        binding.tvVideoHint.text = getString(
+            if (isMFSR) R.string.finish_video_mfsr else R.string.finish_video_not_ready
+        )
         
         // Update helper text with resolution info
         val resolution = when (model.resolution.value) {
@@ -350,12 +666,11 @@ class FinishFragment : AppFragment() {
         
         // Update image helper text with selected frame info
         updateImageHelperText()
-    }
-    
+    }    
     private fun updateImageHelperText() {
         val input = model.framesInput.value
         val frameIndex = model.resolveSelectedSourceFrameIndex()
-        val helperText = if (frameIndex != null && input != null) {
+        val frameText = if (frameIndex != null && input != null) {
             if (model.processedVideoUri.value != null &&
                 input is com.dan.timelapse.framesinput.VideoFramesInput) {
                 val totalSeconds = model.renderedPositionMsForSourceFrame(frameIndex) / 1000
@@ -366,9 +681,10 @@ class FinishFragment : AppFragment() {
                 "Frame ${frameIndex + 1} of ${input.size}"
             }
         } else {
-            getString(R.string.finish_image_helper_text)
+            getString(R.string.current_frame)
         }
-        binding.textImageHelper.text = helperText
+        val format = model.resolvedImageOutputFormat()
+        binding.textImageHelper.text = "$frameText · ${format.label}"
     }
 
     override fun onResume() {
@@ -377,6 +693,7 @@ class FinishFragment : AppFragment() {
     }
 
     override fun onDestroyView() {
+        dismissFramesExportProgress()
         super.onDestroyView()
         _binding = null
     }

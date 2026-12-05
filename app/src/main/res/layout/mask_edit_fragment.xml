@@ -3,139 +3,129 @@
     xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
-    android:layout_height="match_parent"
-    android:background="@color/colorBackground">
+    android:layout_height="wrap_content"
+    android:paddingBottom="16dp">
 
-    <!-- Top-anchored Close button -->
+    <!-- Header: close, title, done -->
     <com.google.android.material.button.MaterialButton
         android:id="@+id/btnMaskClose"
-        style="@style/Widget.Material3.Button.TextButton"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_margin="8dp"
-        android:text="✕"
-        android:textSize="20sp"
-        app:layout_constraintTop_toTopOf="parent"
-        app:layout_constraintStart_toStartOf="parent" />
+        style="@style/Widget.TimeLapse.Button.PillIconTonal"
+        android:layout_width="48dp"
+        android:layout_height="48dp"
+        android:layout_marginStart="12dp"
+        android:layout_marginTop="8dp"
+        android:contentDescription="@string/cancel"
+        app:icon="@drawable/ic_close"
+        app:iconSize="20dp"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent" />
 
-    <!-- Top-anchored Done button -->
+    <TextView
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:text="@string/menu_edit_mask"
+        android:textAppearance="@style/TextAppearance.TimeLapse.TrayTitle"
+        android:textSize="17sp"
+        android:gravity="center"
+        app:layout_constraintBottom_toBottomOf="@id/btnMaskClose"
+        app:layout_constraintEnd_toStartOf="@id/btnMaskDone"
+        app:layout_constraintStart_toEndOf="@id/btnMaskClose"
+        app:layout_constraintTop_toTopOf="@id/btnMaskClose" />
+
     <com.google.android.material.button.MaterialButton
         android:id="@+id/btnMaskDone"
-        style="@style/Widget.Material3.Button.TextButton"
+        style="@style/Widget.TimeLapse.Button.Pill"
         android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_margin="8dp"
-        android:text="✓"
-        android:textSize="20sp"
-        android:textColor="?attr/colorPrimary"
-        app:layout_constraintTop_toTopOf="parent"
-        app:layout_constraintEnd_toEndOf="parent" />
+        android:layout_height="48dp"
+        android:layout_marginTop="8dp"
+        android:layout_marginEnd="12dp"
+        android:minWidth="80dp"
+        android:text="@string/done"
+        android:textSize="14sp"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintTop_toTopOf="parent" />
 
-    <!-- Info text about mask drawing -->
     <TextView
         android:id="@+id/tvMaskInfo"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="Draw over the subject you want to keep perfectly still."
-        android:textSize="14sp"
-        android:textColor="@android:color/darker_gray"
-        android:padding="16dp"
+        android:layout_marginTop="4dp"
+        android:paddingStart="28dp"
+        android:paddingEnd="28dp"
+        android:paddingTop="4dp"
+        android:paddingBottom="4dp"
+        android:text="@string/helper_mask_edit"
+        android:textColor="?attr/colorOnSurfaceVariant"
+        android:textSize="13sp"
+        android:lineSpacingExtra="2sp"
         android:gravity="center"
-        app:layout_constraintTop_toBottomOf="@id/btnMaskClose"
         app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/btnMaskClose" />
+
+    <!-- Mode toolbar: one segmented control, one overflow. -->
+    <com.google.android.material.button.MaterialButtonToggleGroup
+        android:id="@+id/modeGroup"
+        android:layout_width="0dp"
+        android:layout_height="52dp"
+        android:layout_marginStart="12dp"
+        android:layout_marginEnd="8dp"
+        android:layout_marginTop="4dp"
+        android:background="@drawable/bg_mode_group"
+        app:checkedButton="@id/btnModeDraw"
+        app:selectionRequired="true"
+        app:singleSelection="true"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toStartOf="@id/btnMore"
+        app:layout_constraintTop_toBottomOf="@id/tvMaskInfo">
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnModeZoom"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:text="@string/mask_mode_zoom"
+            android:textSize="14sp"
+            android:textAllCaps="false"
+            android:insetTop="0dp"
+            android:insetBottom="0dp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnModeDraw"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:text="@string/mask_mode_draw"
+            android:textSize="14sp"
+            android:textAllCaps="false"
+            android:insetTop="0dp"
+            android:insetBottom="0dp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnModeErase"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:text="@string/mask_mode_erase"
+            android:textSize="14sp"
+            android:textAllCaps="false"
+            android:insetTop="0dp"
+            android:insetBottom="0dp" />
+    </com.google.android.material.button.MaterialButtonToggleGroup>
+
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/btnMore"
+        style="@style/Widget.TimeLapse.Button.PillIconTonal"
+        android:layout_width="52dp"
+        android:layout_height="52dp"
+        android:layout_marginEnd="12dp"
+        android:contentDescription="@string/mask_more"
+        app:icon="@drawable/ic_three_dots"
+        app:iconSize="20dp"
+        app:layout_constraintBottom_toBottomOf="@id/modeGroup"
         app:layout_constraintEnd_toEndOf="parent" />
-
-    <com.google.android.material.card.MaterialCardView
-        android:id="@+id/toolbarCard"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginStart="16dp"
-        android:layout_marginEnd="16dp"
-        android:layout_marginTop="8dp"
-        app:cardCornerRadius="28dp"
-        app:cardBackgroundColor="@color/toast_background"
-        app:layout_constraintTop_toBottomOf="@id/tvMaskInfo"
-        app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintEnd_toEndOf="parent">
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="56dp"
-            android:orientation="horizontal"
-            android:padding="4dp"
-            android:gravity="center_vertical">
-
-            <!-- Zoom Mode -->
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnModeZoom"
-                style="@style/Widget.Material3.Button.OutlinedButton"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1"
-                android:text="Zoom"
-                android:textSize="13sp"
-                android:textAllCaps="false"
-                app:strokeWidth="1dp"
-                app:cornerRadius="24dp"
-                app:autoSizeTextType="uniform"
-                app:autoSizeMinTextSize="10sp"
-                app:autoSizeMaxTextSize="13sp" />
-
-            <!-- Draw Mode -->
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnModeDraw"
-                style="@style/Widget.Material3.Button.OutlinedButton"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1"
-                android:text="Draw"
-                android:textSize="13sp"
-                android:textAllCaps="false"
-                android:layout_marginStart="4dp"
-                app:strokeWidth="1dp"
-                app:cornerRadius="24dp"
-                app:autoSizeTextType="uniform"
-                app:autoSizeMinTextSize="10sp"
-                app:autoSizeMaxTextSize="13sp" />
-
-            <!-- Erase Mode -->
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnModeErase"
-                style="@style/Widget.Material3.Button.OutlinedButton"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1"
-                android:text="Erase"
-                android:textSize="13sp"
-                android:textAllCaps="false"
-                android:layout_marginStart="4dp"
-                app:strokeWidth="1dp"
-                app:cornerRadius="24dp"
-                app:autoSizeTextType="uniform"
-                app:autoSizeMinTextSize="10sp"
-                app:autoSizeMaxTextSize="13sp" />
-
-            <!-- More Menu Button -->
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnMore"
-                style="@style/Widget.Material3.Button.OutlinedButton"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1"
-                android:text="More"
-                android:textSize="13sp"
-                android:textAllCaps="false"
-                android:layout_marginStart="4dp"
-                app:strokeWidth="1dp"
-                app:cornerRadius="24dp"
-                app:icon="@android:drawable/arrow_up_float"
-                app:iconGravity="end"
-                app:iconSize="14dp"
-                app:autoSizeTextType="uniform"
-                app:autoSizeMinTextSize="10sp"
-                app:autoSizeMaxTextSize="13sp" />
-
-        </LinearLayout>
-    </com.google.android.material.card.MaterialCardView>
 
 </androidx.constraintlayout.widget.ConstraintLayout>

@@ -8,7 +8,8 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ArrayAdapter
-import android.widget.PopupMenu
+import android.widget.Toast
+import android.view.MotionEvent
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.activityViewModels
 import com.dan.timelapse.Effect
@@ -16,6 +17,8 @@ import com.dan.timelapse.MainActivity
 import com.dan.timelapse.MainViewModel
 import com.dan.timelapse.R
 import com.dan.timelapse.databinding.TrayStudioBinding
+import com.dan.timelapse.framesinput.FramesInput
+import com.dan.timelapse.framesinput.VideoFramesInput
 import com.dan.timelapse.ui.EffectPickerDialog
 
 class StudioFragment : Fragment() {
@@ -100,18 +103,20 @@ class StudioFragment : Fragment() {
             if (isMFSR) {
                 binding.sliderSampling.isEnabled = false
                 binding.sliderSampling.alpha = 0.38f
-                binding.textSamplingLabel.text = "Intensity (Locked for Super Res)"
+                binding.textSamplingValue.text = getString(R.string.intensity_locked)
                 // Also disable endless toggle — SUPER_RESOLUTION doesn't support it
                 binding.switchEndless.isEnabled = false
-                binding.switchEndless.alpha = 0.38f
+                binding.switchEndless.alpha = 1f
                 binding.switchEndless.isChecked = false
             } else {
-                val blendingValue = model.frameBlending.value
-                binding.textSamplingLabel.text = "Intensity (${blendingValue ?: 10} frames)"
+                val blendingValue = model.frameBlending.value ?: 10
+                updateSamplingValue(blendingValue)
             }
 
             // The speed summary must not promise a stride the renderer will skip.
             updateSpeedSummary()
+            binding.blendWeightGroup.visibility =
+                if (supportsBlendBias(effect)) View.VISIBLE else View.GONE
         }
 
         // Sampling slider - set initial value with safe clamping
@@ -120,7 +125,7 @@ class StudioFragment : Fragment() {
             binding.sliderSampling.valueFrom, 
             binding.sliderSampling.valueTo
         )
-        updateSamplingLabel(binding.sliderSampling.value.toInt())
+        updateSamplingValue(binding.sliderSampling.value.toInt())
         
         // Force the UI to immediately respect the saved Endless toggle state on load
         updateSliderState(model.isEndless.value ?: false)
@@ -133,12 +138,32 @@ class StudioFragment : Fragment() {
                 // Hard floor at 2 frames - single-frame stacking is meaningless
                 val safeValue = value.toInt().coerceAtLeast(2)
                 model.setFrameBlending(safeValue)
-                updateSamplingLabel(safeValue)
+                updateSamplingValue(safeValue)
             }
+        }
+
+        setupBlendWeightControls()
+
+        binding.btnHoldPreview.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    (activity as? MainActivity)?.beginOriginalPreview()
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    (activity as? MainActivity)?.endOriginalPreview()
+                    true
+                }
+                else -> true
+            }
+        }
+        model.processedVideoUri.observe(viewLifecycleOwner) { uri ->
+            updateHoldPreviewVisibility(uri != null, model.framesInput.value)
         }
 
         // Lock the blending slider - observe framesInput to dynamically cap slider max
         model.framesInput.observe(viewLifecycleOwner) { input ->
+            updateHoldPreviewVisibility(model.processedVideoUri.value != null, input)
             val frameCount = input?.size?.toFloat() ?: 30f
             val minSliderVal = binding.sliderSampling.valueFrom // Usually 2.0f
             
@@ -194,7 +219,7 @@ class StudioFragment : Fragment() {
             }
             
             // Update the label to reflect the blending value
-            binding.textSamplingLabel.text = "Intensity (${blendingValue ?: 10} frames)"
+            updateSamplingValue(blendingValue ?: 10)
         }
     }
 
@@ -236,9 +261,11 @@ class StudioFragment : Fragment() {
 
         binding.switchEndless.isEnabled = supportsEndless
 
-        // Visual feedback - grey out when not supported
+        // Visual feedback - grey out when not supported. Do not alpha the whole
+        // switch: that also fades its label, leaving "Endless" unreadable. Material
+        // already renders the control as disabled from isEnabled.
         if (!supportsEndless) {
-            binding.switchEndless.alpha = 0.38f
+            binding.switchEndless.alpha = 1f
             binding.switchEndless.isChecked = false
         } else {
             binding.switchEndless.alpha = 1.0f
@@ -251,7 +278,7 @@ class StudioFragment : Fragment() {
         
         // Show/hide None effect helper text
         binding.textNoneEffectHelper.visibility = if (isNoneEffect) View.VISIBLE else View.GONE
-        binding.textHelperStacking.visibility = if (isNoneEffect) View.GONE else View.VISIBLE
+        binding.textHelperStacking.visibility = View.GONE
     }
 
     private fun updateSliderState(isEndless: Boolean) {
@@ -263,8 +290,43 @@ class StudioFragment : Fragment() {
         }
     }
 
-    private fun updateSamplingLabel(value: Int) {
-        binding.textSamplingLabel.text = "Intensity $value frames"
+    private fun updateSamplingValue(value: Int) {
+        binding.textSamplingValue.text =
+            resources.getQuantityString(R.plurals.intensity_value, value, value)
+    }
+
+    private fun setupBlendWeightControls() {
+        val slider = binding.sliderBlendWeight
+        val initial = (model.blendBias.value ?: 50).coerceIn(0, 100)
+        slider.value = initial.toFloat()
+        updateBlendWeightLabel(initial)
+        binding.blendWeightGroup.visibility =
+            if (supportsBlendBias(model.visualEffect.value)) View.VISIBLE else View.GONE
+
+        slider.addOnChangeListener { _, value, fromUser ->
+            updateBlendWeightLabel(value.toInt())
+            if (fromUser) model.setBlendBias(value.toInt())
+        }
+
+        model.blendBias.observe(viewLifecycleOwner) { bias ->
+            val value = (bias ?: 50).coerceIn(0, 100)
+            if (slider.value != value.toFloat()) slider.value = value.toFloat()
+            updateBlendWeightLabel(value)
+        }
+    }
+
+    /** Only the two weighted-average families use the bias control. */
+    private fun supportsBlendBias(effect: Effect?): Boolean = when (effect) {
+        Effect.AVERAGE_WEIGHTED_FOR_LAST,
+        Effect.AVERAGE_WEIGHTED_FOR_LIGHT,
+        Effect.ENDLESS_AVERAGE_WEIGHTED_FOR_LAST,
+        Effect.ENDLESS_AVERAGE_WEIGHTED_FOR_LIGHT -> true
+        else -> false
+    }
+
+    private fun updateBlendWeightLabel(value: Int) {
+        binding.textBlendWeight.text =
+            getString(R.string.blend_weight_value, value.coerceIn(0, 100))
     }
 
     private fun setupGenerateButton() {
@@ -280,7 +342,7 @@ class StudioFragment : Fragment() {
             model.triggerStudioProcess()
         }
 
-        binding.btnGenerateMenu.setOnClickListener { view ->
+        binding.btnGenerateMenu.setOnClickListener { _ ->
             showGenerateOptionsSheet()
         }
         
@@ -294,25 +356,25 @@ class StudioFragment : Fragment() {
      */
     private fun updateSpeedSummary() {
         val speed = model.speedMultiplier.value ?: 1
-        val baseDesc = "Controls how many frames are merged together to create the final look."
         val applicable = model.isInputSpeedApplicable()
         when {
             !applicable -> {
                 binding.tvSpeedSummary.visibility = View.VISIBLE
-                binding.tvSpeedSummary.text = "Input speed not used by Super Resolution"
-                binding.textHelperStacking.text = baseDesc
+                binding.tvSpeedSummary.text = getString(R.string.speed_not_used)
             }
             speed <= 1 -> {
                 binding.tvSpeedSummary.visibility = View.GONE
-                binding.textHelperStacking.text = baseDesc
             }
             else -> {
-                val framesSkipped = speed - 1
                 binding.tvSpeedSummary.visibility = View.VISIBLE
-                binding.tvSpeedSummary.text = "${speed}x Speed (Skipping $framesSkipped frames between captures)"
-                binding.textHelperStacking.text = "$baseDesc • (Speed: ${speed}x, skipping ${framesSkipped} frames)"
+                binding.tvSpeedSummary.text =
+                    getString(R.string.speed_summary, speed, speed - 1)
             }
         }
+        // The static helper under the slider explains the control; the speed chip
+        // above carries the only variable part. Two copies of the same sentence
+        // read as a bug.
+        binding.textHelperStacking.visibility = View.GONE
     }
 
     private fun showGenerateOptionsSheet() {
@@ -336,17 +398,17 @@ class StudioFragment : Fragment() {
         // renderer deliberately ignores this value. A live slider that changes
         // nothing is worse than a disabled one that says why.
         if (model.isInputSpeedApplicable()) {
-            tvInputLabel.text = "Input speed: ${currentSpeed}x"
+            tvInputLabel.text = getString(R.string.input_speed_value, currentSpeed)
         } else {
             sliderInput.isEnabled = false
             sliderInput.alpha = 0.38f
-            tvInputLabel.text = "Input speed: not used by Super Resolution"
-            tvInputHint.text = "Super Resolution needs every frame"
+            tvInputLabel.text = getString(R.string.input_speed_locked)
+            tvInputHint.text = getString(R.string.input_speed_locked_hint)
         }
 
         sliderInput.addOnChangeListener { _, value, _ ->
             val speed = model.speedOptions[value.toInt()]
-            tvInputLabel.text = "Input speed: ${speed}x"
+            tvInputLabel.text = getString(R.string.input_speed_value, speed)
             model.setSpeedMultiplierFromIndex(value.toInt())
         }
         
@@ -365,11 +427,11 @@ class StudioFragment : Fragment() {
         sliderOutput.valueTo = (model.previewFpsOptions.size - 1).toFloat()
         val currentFps = model.previewFps.value ?: 30
         sliderOutput.value = model.previewFpsOptions.indexOf(currentFps).coerceAtLeast(0).toFloat()
-        tvOutputLabel.text = "Preview: $currentFps FPS"
+        tvOutputLabel.text = getString(R.string.preview_fps_value, currentFps)
 
         sliderOutput.addOnChangeListener { _, value, _ ->
             val fps = model.previewFpsOptions[value.toInt()]
-            tvOutputLabel.text = "Preview: $fps FPS"
+            tvOutputLabel.text = getString(R.string.preview_fps_value, fps)
         }
         
         sliderOutput.addOnSliderTouchListener(object : com.google.android.material.slider.Slider.OnSliderTouchListener {
@@ -393,6 +455,11 @@ class StudioFragment : Fragment() {
         switchAutoSave.isChecked = model.autoSaveAfterRender.value ?: false
         switchAutoSave.setOnCheckedChangeListener { _, isChecked ->
             model.setAutoSaveAfterRender(isChecked)
+            Toast.makeText(
+                requireContext(),
+                if (isChecked) getString(R.string.auto_save_on) else getString(R.string.auto_save_off),
+                Toast.LENGTH_SHORT
+            ).show()
         }
 
         // Preserve audio switch
@@ -402,26 +469,18 @@ class StudioFragment : Fragment() {
             model.setPreserveAudio(isChecked)
         }
 
+        view.findViewById<com.google.android.material.button.MaterialButton>(R.id.btnSpeedDone)
+            ?.setOnClickListener { bottomSheetDialog.dismiss() }
+
         bottomSheetDialog.show()
     }
 
-    private fun showGenerateMenu(anchor: View) {
-        val popup = PopupMenu(requireContext(), anchor)
-        popup.menuInflater.inflate(R.menu.menu_studio_generate, popup.menu)
-
-        popup.menu.findItem(R.id.menu_auto_save)?.isChecked = model.autoSaveAfterRender.value == true
-
-        popup.setOnMenuItemClickListener { item ->
-            when (item.itemId) {
-                R.id.menu_auto_save -> {
-                    item.isChecked = !item.isChecked
-                    model.setAutoSaveAfterRender(item.isChecked)
-                    true
-                }
-                else -> false
-            }
-        }
-        popup.show()
+    /** Hold-to-preview works for video and image sequences (both have a rendered preview). */
+    private fun updateHoldPreviewVisibility(hasRender: Boolean, input: FramesInput?) {
+        val previewable = input is VideoFramesInput ||
+                input is com.dan.timelapse.framesinput.ImagesFramesInput
+        binding.btnHoldPreview.visibility =
+            if (hasRender && previewable) View.VISIBLE else View.GONE
     }
 
     override fun onDestroyView() {

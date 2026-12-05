@@ -170,6 +170,7 @@ class VideoTools {
             val buffer = ByteBuffer.allocate(BUFFER_SIZE)
             val bufferInfo = MediaCodec.BufferInfo()
             var extractor: MediaExtractor? = null
+            var muxer: MediaMuxer? = null
 
             try {
                 extractor = MediaExtractor()
@@ -177,7 +178,7 @@ class VideoTools {
                 val trackFormat = extractor.getTrackFormat(0)
                 extractor.selectTrack(0)
 
-                val muxer = MediaMuxer(tmpFile, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                muxer = MediaMuxer(tmpFile, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
                 val destTrackIndex = muxer.addTrack(trackFormat)
                 muxer.start()
 
@@ -199,11 +200,25 @@ class VideoTools {
                 }
 
                 muxer.stop()
+                muxer.release()
+                muxer = null
                 success = true
             } catch (e: Exception) {
                 e.printStackTrace()
             } finally {
-                extractor?.release()
+                // A throw from readSampleData/writeSampleData/stop used to leak the
+                // muxer and its file descriptor; only the extractor was released.
+                muxer?.let { openMuxer ->
+                    try { openMuxer.stop() } catch (e: Exception) {
+                        android.util.Log.w("VideoTools", "changeFps: muxer.stop() during cleanup failed", e)
+                    }
+                    try { openMuxer.release() } catch (e: Exception) {
+                        android.util.Log.w("VideoTools", "changeFps: muxer.release() failed", e)
+                    }
+                }
+                try { extractor?.release() } catch (e: Exception) {
+                    android.util.Log.w("VideoTools", "changeFps: extractor.release() failed", e)
+                }
             }
 
             if (!success) {
@@ -279,7 +294,12 @@ class VideoTools {
                             videoDone = true
                         } else {
                             bufferInfo.presentationTimeUs = videoTime
-                            bufferInfo.flags = videoExtractor.sampleFlags
+                            // SAMPLE_FLAG_PARTIAL collides with BUFFER_FLAG_CODEC_CONFIG;
+                            // translate only the sync bit.
+                            bufferInfo.flags =
+                                if (videoExtractor.sampleFlags and
+                                    MediaExtractor.SAMPLE_FLAG_SYNC != 0
+                                ) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                             muxer.writeSampleData(videoTrackIndex, buffer, bufferInfo)
                             lastVideoPtsUs = videoTime
                             videoExtractor.advance()
@@ -297,7 +317,10 @@ class VideoTools {
                             audioDone = true
                         } else {
                             bufferInfo.presentationTimeUs = audioTime
-                            bufferInfo.flags = extractor.sampleFlags
+                            bufferInfo.flags =
+                                if (extractor.sampleFlags and
+                                    MediaExtractor.SAMPLE_FLAG_SYNC != 0
+                                ) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                             muxer.writeSampleData(newAudioTrackIndex, buffer, bufferInfo)
                             extractor.advance()
                         }
@@ -308,6 +331,7 @@ class VideoTools {
 
                 muxer.stop()
                 muxer.release()
+                muxer = null
                 
                 if (tempMuxedFile.exists() && tempMuxedFile.length() > 0) {
                     renderedVideoFile.delete()
@@ -318,8 +342,22 @@ class VideoTools {
             } catch (e: Exception) {
                 android.util.Log.e("VideoTools", "Time-scaled audio muxing failed", e)
             } finally {
-                extractor?.release()
-                videoExtractor?.release()
+                // A throw from writeSampleData/stop used to leak the muxer and its
+                // descriptor; only the extractors were released.
+                muxer?.let { openMuxer ->
+                    try { openMuxer.stop() } catch (e: Exception) {
+                        android.util.Log.w("VideoTools", "muxTimeScaledAudio: muxer.stop() during cleanup failed", e)
+                    }
+                    try { openMuxer.release() } catch (e: Exception) {
+                        android.util.Log.w("VideoTools", "muxTimeScaledAudio: muxer.release() failed", e)
+                    }
+                }
+                try { extractor?.release() } catch (e: Exception) {
+                    android.util.Log.w("VideoTools", "muxTimeScaledAudio: audio extractor.release() failed", e)
+                }
+                try { videoExtractor?.release() } catch (e: Exception) {
+                    android.util.Log.w("VideoTools", "muxTimeScaledAudio: video extractor.release() failed", e)
+                }
             }
             return false
         }

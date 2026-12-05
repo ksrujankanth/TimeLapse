@@ -1,23 +1,35 @@
 # TimeLapse
 
-Create high-quality timelapse videos from existing videos or a series of photos. The app helps blend frames over time, stabilize shaky footage, and export the result as a video or a still image.
+Create high-quality timelapse videos from existing videos or a series of photos. The app blends frames over time, stabilizes shaky footage, and exports the result as a video or a still image.
 
 In plain terms: an effect is applied across a span of N frames at once, not to each frame on its own. That is what smooths moving water, cuts noise, and gives the long-exposure look.
 
-Version 3.0 moved the app to four tabs: Media, Adjust, Effects and Save. Version 3.0.1 is a quality and reliability update.
+Version 3.1 adds camera RAW input, more save formats, frame export, and new ways to get media in. The app has four tabs: Media, Adjust, Effects and Save.
 
-## What's new in 3.0.1
+## What's new in 3.1.0
 
-- **Live effect previews.** The effect dropdown is now a tile sheet where every effect is shown as a short animation of what it does.
-- **Better stabilization.** Smooth mode is the default; it removes jitter while keeping pans. The crop is solved automatically, so the output has no black edges, and a tripod-friendly anchor mode is still available.
-- **Better super resolution.** The fusion engine now splats samples instead of blurring them together, rejects misaligned frames, adapts its sharpening to the source, and keeps at least half of a burst.
-- **16-bit input and output.** Super Resolution accepts 16-bit TIFF and PNG sequences and exports a lossless 16-bit PNG.
-- **Share sheet support.** Send photos, videos, or a folder to TimeLapse from Photos, Files, or any other app.
-- **More reliable sessions.** Folder and multi-photo sessions reopen correctly after a restart, and large folders scan in seconds.
-- **Input speed for every effect.** The Nx speed control now also decimates stacking effects, and a single unreadable frame no longer aborts a render. Moving the slider only refreshes the preview; it no longer auto-saves a file on every stop.
-- **No zero-second videos.** A clip or speed setting that cannot fill a stack window is refused with a clear message instead of saving a one-frame MP4.
-- **Smarter progress and time estimates.** The progress bar and the remaining time now follow the same learned phase plan, so the bar no longer races through scanning and then crawls through alignment. Loading dialogs also distinguish image header probing from full loading.
-- **16 KB page-size native libraries**, required by Android 15+ and newer devices.
+**RAW input.**
+DNG and other camera raw files open now. (Output stays RGB, not raw. The pixels are already changed, so the original sensor data can't be rebuilt.)
+
+**Supports multiple output formats: DNG, TIFF, PNG, JPEG.**
+
+**Share from any app: photos, videos or RAW files, straight into TimeLapse.**
+
+**Now you can save any selected frame, or all frames, as individual images.**
+Effects already applied.
+
+**MP4s render fully.**
+Some MP4 and fMP4 clips used to stop early. Fixed.
+
+**Hold to compare.**
+Press and hold for the original, release for the result. Works on image sequences now. Stabilization got a smoothing slider too.
+
+**Undo/redo added in mask editor.**
+
+**Pick up where you left off.**
+Your last selection comes back on reopen. A missing file no longer fails the whole batch.
+
+**Bug fixes and stability improvements.**
 
 ## Download
 
@@ -25,33 +37,35 @@ The APK is on the [releases page](https://github.com/ksrujankanth/TimeLapse/rele
 
 Requirements: Android 10 (API 29) or newer, arm64 or armeabi-v7a.
 
-![Raw frame to average stack](screenshots/before-after.gif)
+![Original frame compared with an average stack](screenshots/before-after.gif)
 
-The GIF shows a raw frame and the same clip after an average stack. The moving water smooths out and the noise drops.
+The GIF shows an original frame and the same clip after an average stack. The moving water smooths out and the noise drops.
 
 <p>
   <img src="screenshots/03-effects.jpg" width="49%" alt="Effect picker">
   <img src="screenshots/05-save-export.jpg" width="49%" alt="Save screen">
 </p>
 
-**Effects** — average stack, motion blur, light trails, lighten average, long exposure (sum), HDR, median cleanup, motion extraction, transition, super resolution. Each effect is previewed as a live animation in the picker. Pick one, set the stack length, and apply it.
+**Media.** Load a video, an image sequence, or a folder. The last source can be reopened from the same screen. You can also share photos or videos into TimeLapse from any other app, including RAW files.
 
-**Save** — export the rendered video or save and share the current frame as an image. FPS, bitrate, and H.265 are available when the device supports them.
+**Camera RAW.** Load DNG, CR2/CR3, NEF, ARW, ORF, RW2, RAF and other camera RAW files. LibRaw demosaics them with the camera white balance and orientation, and Super Resolution uses the full 16-bit samples. Saved stills are processed RGB, not camera raw.
+
+**Effects.** Average stack, motion blur, light trails, lighten average, long exposure (sum), HDR, median cleanup, motion extraction, transition, super resolution and Clean Stack. Clean Stack blends 8 to 30 photos into one cleaner image. Each effect is previewed as a live animation in the picker. Pick one, set the stack length, and apply it.
+
+**Save.** Export the rendered video, save the current frame, or export all rendered frames as individual images. Frames are saved with the effect, transform, stabilization, trim and input speed already applied. Stills can be written as JPEG, PNG, 16-bit TIFF or a 16-bit linear RGB DNG.
+
+**Adjust.** Stabilization has a smoothing slider. The mask editor keeps a subject still while the rest of the frame is aligned, and now has undo and redo.
 
 <p>
   <img src="screenshots/07-rendering.jpg" width="49%" alt="Rendering progress">
   <img src="screenshots/06-empty-state.jpg" width="49%" alt="Media screen">
 </p>
 
-**Rendering** — live progress with frame counts, cancellable at any time.
-
-**Media** — load a video, an image sequence, or a folder. The last source can be reopened from the same screen, and the app accepts media shared from other apps through the Android share sheet.
+**Rendering.** Live progress with frame counts, cancellable at any time.
 
 <p align="center">
   <img src="screenshots/04-mask-editor.jpg" width="49%" alt="Mask editor">
 </p>
-
-**Mask editor** — draw over the subject you want to keep still. The mask is used during stabilization.
 
 ## Build
 

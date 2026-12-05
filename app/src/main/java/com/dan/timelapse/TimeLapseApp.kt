@@ -2,7 +2,6 @@ package com.dan.timelapse
 
 import android.app.Application
 import android.util.Log
-import com.google.android.material.color.DynamicColors
 import org.opencv.android.OpenCVLoader
 
 class TimeLapseApp : Application() {
@@ -26,11 +25,14 @@ class TimeLapseApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        
-        // 🚨 THE MISSING SWITCH: Enable Material You dynamic colors globally
-        // This applies the user's wallpaper colors to ?attr/colorPrimary throughout the app
-        DynamicColors.applyToActivitiesIfAvailable(this)
-        Log.d(TAG, "Dynamic colors enabled")
+
+        // The app ships its own palette on purpose (see res/values/themes.xml).
+        // Material You dynamic colour was enabled here and it produced two accents at
+        // once: code paths that read @color/colorPrimary directly (the effect picker
+        // border, the mask brush) stayed brand cyan while every ?attr/colorPrimary
+        // component followed the wallpaper, so the UI showed cyan and pink together.
+        // A photo/video editor also needs neutral surfaces that do not tint the user's
+        // judgement of the media. Keep the fixed palette.
 
         // Read the learned ETA model off the main thread so the first render does
         // not pay for a SharedPreferences + JSON parse inside a progress dialog.

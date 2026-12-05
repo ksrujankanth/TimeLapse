@@ -17,9 +17,12 @@ class VideoWriter(
     private var encoder: VideoEncoder? = null
 
     /**
-     * Output frames actually handed to the encoder. The render validates this
-     * before publishing: a stacking filter that never fills its window emits a
-     * single frame, and a one-frame MP4 has a 0 ms duration.
+     * Output frames actually handed to the encoder surface.
+     *
+     * This counts SUCCESSES, not attempts: [VideoEncoder.write] returns false
+     * when the codec has failed or the surface refused the frame. The render
+     * validates this before publishing — a stacking filter that never fills its
+     * window emits a single frame, and a one-frame MP4 has a 0 ms duration.
      */
     var framesWritten: Int = 0
         private set
@@ -61,8 +64,8 @@ class VideoWriter(
             if (frameToWrite.nativeObj != frame.nativeObj) frameToWrite.release()
             frameToWrite = resized
         }
-        encoder?.write(frameToWrite)
-        framesWritten++
+        val wrote = encoder?.write(frameToWrite) ?: false
+        if (wrote) framesWritten++
         if (frameToWrite.nativeObj != frame.nativeObj) {
             frameToWrite.release()
         }

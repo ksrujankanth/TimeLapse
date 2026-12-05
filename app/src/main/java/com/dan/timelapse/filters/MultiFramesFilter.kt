@@ -30,7 +30,7 @@ abstract class MultiFramesFilter(private val size: Int, private val notifyOnPart
 
     open fun reset() {
         for (frame in frames) {
-            if (frame != null && !frame.empty()) {
+            if (!frame.empty()) {
                 frame.release()
             }
         }

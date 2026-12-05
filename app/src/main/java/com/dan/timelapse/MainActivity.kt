@@ -38,6 +38,7 @@ import androidx.lifecycle.viewModelScope
 import com.dan.timelapse.databinding.ActivityMainBinding
 import com.dan.timelapse.framesinput.ImagesFramesInput
 import com.dan.timelapse.framesinput.VideoFramesInput
+import com.dan.timelapse.output.ImageOutputFormat
 import com.dan.timelapse.images.ImageLoaderUtils
 import com.dan.timelapse.screens.*
 import com.dan.timelapse.utils.UriFile
@@ -66,12 +67,25 @@ import com.dan.timelapse.eta.EtaPhase
 import com.dan.timelapse.eta.EtaSpecs
 import com.dan.timelapse.utils.OutputParams
 import com.dan.timelapse.utils.ShareIntentRules
+import com.dan.timelapse.utils.RestoreBatch
+import com.dan.timelapse.utils.SessionRestorePolicy
 import com.dan.timelapse.utils.SharedMediaMaterializer
 import com.dan.timelapse.video.VideoTools
 import java.io.File
 import androidx.appcompat.app.AlertDialog
 
 class MainActivity : AppCompatActivity() {
+
+    private companion object {
+        const val KEY_MASK_EDIT_WAS_OPEN = "mask_edit_was_open"
+
+        /** Tray motion: enter is slightly longer than exit, with a decelerating curve. */
+        const val TRAY_ENTER_MS = 260L
+        const val TRAY_EXIT_MS = 190L
+        const val TRAY_FADE_MS = 200L
+        const val TRAY_SWITCH_MS = 220L
+    }
+
     private lateinit var binding: ActivityMainBinding
     private val model: MainViewModel by viewModels()
     private lateinit var gestureDetector: GestureDetector
@@ -84,6 +98,8 @@ class MainActivity : AppCompatActivity() {
     private var isTrayForcedOpen = false
     private var isFrameSelectionMode = false
     private var isMaskEditMode = false
+    /** True when this instance was recreated while the mask editor was open. */
+    private var maskEditorWasOpenBeforeRecreate = false
     private var generateDialog: AlertDialog? = null
     private var processingJob: kotlinx.coroutines.Job? = null
     private var cancelPressCount = 0
@@ -112,15 +128,8 @@ class MainActivity : AppCompatActivity() {
     private var loadingDialog: AlertDialog? = null
     private var loadingJob: Job? = null
 
-    /**
-     * True while the loaded media came from a share intent.
-     *
-     * A share hands over a ONE-SHOT read grant (Google Photos' cloud items included), so the
-     * URI must never be written into the saved session: the grant is gone on the next launch
-     * and the session would "restore" into nothing. Share loads are deliberately not persisted;
-     * the media still lives in the app cache for the whole session.
-     */
-    private var isSharedMediaSession = false
+    // The share-session flag lives in the ViewModel so saveSession() can enforce the
+    // one-shot-grant rule in one place (see MainViewModel.isSharedMediaSession).
     private val shareMaterializer by lazy { SharedMediaMaterializer(this) }
 
     /** What a share intent asked us to open. A null kind means "sniff the bytes". */
@@ -171,7 +180,7 @@ class MainActivity : AppCompatActivity() {
                     append("Tick: $tickCount\n")
                     append("JVM: ${jvmUsed}MB / ${jvmMax}MB\n")
                     append("Native: ${nativeUsed}MB\n")
-                    append("State: ${if (binding.videoContainer.isEnabled) "Zoom ENABLED" else "Zoom LOCKED"}")
+                    append("State: ${if (binding.videoContainer.isZoomEnabled) "Zoom ENABLED" else "Zoom LOCKED"}")
                 }
             } catch (e: Exception) {
                 // Ignore errors during shutdown
@@ -419,8 +428,6 @@ class MainActivity : AppCompatActivity() {
     private val openFileLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == RESULT_OK) {
             result.data?.data?.let { onFileSelected(it) }
-        } else {
-            Toast.makeText(this, "Video selection cancelled or permission denied", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -431,16 +438,12 @@ class MainActivity : AppCompatActivity() {
             } ?: result.data?.data?.let { listOf(it) }
 
             if (!uris.isNullOrEmpty()) onImagesSelected(uris)
-        } else {
-            Toast.makeText(this, "Image selection cancelled or permission denied", Toast.LENGTH_SHORT).show()
         }
     }
 
     private val openFolderLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == RESULT_OK) {
             result.data?.data?.let { onFolderSelected(it) }
-        } else {
-            Toast.makeText(this, "Folder selection cancelled or permission denied", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -464,13 +467,64 @@ class MainActivity : AppCompatActivity() {
             android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
     })
 
+    /**
+     * Change the still Save format from the Finish screen.
+     *
+     * If a rendered still exists, re-encode it immediately so Save/Share writes
+     * the newly selected format instead of silently copying the old extension.
+     * Otherwise the choice applies to the next render.
+     */
+    fun applyImageOutputFormat(format: ImageOutputFormat) {
+        model.setImageOutputFormat(format)
+        val resolved = model.resolvedImageOutputFormat()
+        if (model.getProcessedImageFile() == null) {
+            showToast("Save format: ${resolved.label} (applies to the next render)")
+            return
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            val error = model.convertProcessedImageTo(resolved)
+            withContext(Dispatchers.Main) {
+                if (error == null) {
+                    showToast("Save format: ${resolved.label}")
+                } else {
+                    showToast("Could not convert to ${resolved.label}: $error")
+                }
+            }
+        }
+    }
+
     fun openFolderPicker() = openFolderLauncher.launch(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
     })
 
+    /**
+     * The media canvas is black in both themes, so the status bar is always black
+     * with light icons. The navigation bar follows the theme so it merges with the
+     * bottom navigation. Driving this from code (instead of trusting the theme's
+     * window attributes alone) keeps the bars correct after a night-mode change and
+     * on OEMs that re-tint them from the window background.
+     */
+    private fun applySystemBarAppearance() {
+        val dark = (resources.configuration.uiMode and
+                android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                android.content.res.Configuration.UI_MODE_NIGHT_YES
+        window.statusBarColor = android.graphics.Color.BLACK
+        window.navigationBarColor = androidx.core.content.ContextCompat.getColor(this, R.color.nav_background)
+        window.isStatusBarContrastEnforced = false
+        window.isNavigationBarContrastEnforced = false
+        androidx.core.view.WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = !dark
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // A recreate while the mask editor was open is the ONLY case the surface
+        // repair may run for; the editor legitimately disables zoom while drawing.
+        maskEditorWasOpenBeforeRecreate =
+            savedInstanceState?.getBoolean(KEY_MASK_EDIT_WAS_OPEN, false) == true
         
         try {
             org.opencv.android.OpenCVLoader.initDebug()
@@ -482,12 +536,17 @@ class MainActivity : AppCompatActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        applySystemBarAppearance()
+
         clearMfsrCache()
-        model.loadMfsrEtaCache(this)
+        model.loadMfsrEtaCache()
         
-        ViewCompat.setOnApplyWindowInsetsListener(binding.mainRoot) { view, windowInsets ->
+        ViewCompat.setOnApplyWindowInsetsListener(binding.mainRoot) { _, windowInsets ->
             val insets = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars())
-            binding.bottomNavigation.setPadding(0, 0, 0, insets.bottom)
+            val navBreathing = (6f * resources.displayMetrics.density).toInt()
+            // The label strip needs its own bottom padding; the system inset is 0 on
+            // gesture navigation, which used to leave the labels 5 px from the edge.
+            binding.bottomNavigation.setPadding(0, navBreathing, 0, insets.bottom + navBreathing)
             binding.videoContainer.setPadding(0, insets.top, 0, 0)
             WindowInsetsCompat.CONSUMED
         }
@@ -540,34 +599,51 @@ class MainActivity : AppCompatActivity() {
             // flag lives in the ViewModel.)
             model.shareIntentConsumed = true
             loadSharedPayload(pendingShare)
-        } else
-        // Auto-load last session if exists
-        lifecycleScope.launch(Dispatchers.IO) {
-            try {
-                // loadLastSession assigns LiveData values (setValue), which requires the main thread
-                val (uri, _) = withContext(Dispatchers.Main) { model.loadLastSession(this@MainActivity) }
-                if (uri != null) {
-                    if (isUriAccessible(uri)) {
-                        withContext(Dispatchers.Main) {
-                            Log.d("TimeLapse", "Auto-loading last session: $uri")
-                            onOpenLastSelection()
+        } else if (!SessionRestorePolicy.shouldRestoreLastSession(
+                isShareSessionActive = model.isSharedMediaSession && model.framesInput.value != null
+            )
+        ) {
+            // A recreation (theme toggle, split-screen) must not replace a live
+            // share session with the old persisted one: the share was never
+            // saved, so the loader would restore yesterday's clip over it.
+            Log.d("TimeLapse", "Skipping last-session restore: a share session is live")
+        } else {
+            // Auto-load last session if exists
+            lifecycleScope.launch(Dispatchers.IO) {
+                try {
+                    // loadLastSession assigns LiveData values (setValue), which requires the main thread
+                    val (uri, _) = withContext(Dispatchers.Main) { model.loadLastSession(this@MainActivity) }
+                    if (uri != null) {
+                        if (isUriAccessible(uri)) {
+                            withContext(Dispatchers.Main) {
+                                Log.d("TimeLapse", "Auto-loading last session: $uri")
+                                onOpenLastSelection()
+                            }
+                        } else {
+                            Log.w("TimeLapse", "Persisted URI permission revoked. Clearing stale session.")
+                            clearSavedSession()
                         }
-                    } else {
-                        Log.w("TimeLapse", "Persisted URI permission revoked. Clearing stale session.")
-                        clearSavedSession()
                     }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: FileNotFoundException) {
+                    Log.e("TimeLapse", "Auto-load failed — file not found, clearing session", e)
+                    withContext(Dispatchers.Main + NonCancellable) { clearSavedSession() }
+                } catch (e: IOException) {
+                    Log.w("TimeLapse", "Auto-load failed — transient I/O error, keeping session", e)
+                } catch (e: Exception) {
+                    Log.e("TimeLapse", "Auto-load failed — clearing stale session", e)
+                    withContext(Dispatchers.Main + NonCancellable) { clearSavedSession() }
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: FileNotFoundException) {
-                Log.e("TimeLapse", "Auto-load failed — file not found, clearing session", e)
-                withContext(Dispatchers.Main + NonCancellable) { clearSavedSession() }
-            } catch (e: IOException) {
-                Log.w("TimeLapse", "Auto-load failed — transient I/O error, keeping session", e)
-            } catch (e: Exception) {
-                Log.e("TimeLapse", "Auto-load failed — clearing stale session", e)
-                withContext(Dispatchers.Main + NonCancellable) { clearSavedSession() }
             }
+        }
+
+        // A notification Cancel action starts this activity with a dedicated action.
+        // If the process was recreated there is no render to cancel, but the same
+        // path is harmless and keeps the intent from being reparsed as a share.
+        if (intent?.action == RenderService.ACTION_CANCEL_RENDER) {
+            model.cancelProcessing()
+            intent?.action = null
         }
 
         // Debug-only hook so a device run can start (and cancel) an SR render without
@@ -711,7 +787,17 @@ class MainActivity : AppCompatActivity() {
             binding.mainVideoView.setRotation(degrees)
             applyVideoRotation(degrees)
             binding.videoView.requestLayout()
-            
+
+            // Rotation used to drop the saved zoom/pan even though a cold start and a
+            // tab switch both restore it, so a rotated preview silently jumped back to
+            // fit (F-C20). Re-apply the same transform after the layout pass.
+            val xform = model.previewTransform.value
+            if (xform != null && xform.scale > 1.0f) {
+                binding.videoContainer.post {
+                    binding.videoContainer.restoreZoom(xform.scale, xform.translateX, xform.translateY)
+                }
+            }
+
             binding.videoContainer.post {
                 if (!isTrayForcedOpen && model.framesInput.value != null && shouldAutoHideTrayForVideo()) {
                     hideTray()
@@ -808,6 +894,9 @@ class MainActivity : AppCompatActivity() {
 
         model.triggerStudioProcess.observe(this) {
             val suppressAutoSave = model.consumeAutoSaveSuppression()
+            // A batch export passes fixed render parameters. Consume them once, here,
+            // before any early return: a normal Studio render must never inherit them.
+            val renderOverrides = model.consumeRenderOverrides()
             // FIX 3: Force media player cleanup on Main thread BEFORE heavy CPU work begins
             lifecycleScope.launch(Dispatchers.Main) {
                 try {
@@ -819,14 +908,12 @@ class MainActivity : AppCompatActivity() {
             }
             
             // Capture this IMMEDIATELY at the top of the observer, before dialogs or coroutines start
-            val exactPausedMs = try { binding.videoView.currentPosition.toLong() } catch(e: Exception){ 0L }
-            
             val input = model.framesInput.value
             val width = model.outputWidth
             val height = model.outputHeight
             
             if (input == null) {
-                showToast("No media loaded")
+                showToast(getString(R.string.no_media_loaded))
                 return@observe
             }
             if (width <= 0 || height <= 0) {
@@ -863,7 +950,7 @@ class MainActivity : AppCompatActivity() {
                     set(OutputParams.KEY_WIDTH, width)
                     set(OutputParams.KEY_HEIGHT, height)
                     set(OutputParams.KEY_FPS, model.outputFps.value ?: model.previewFps.value ?: 30)
-                    set(OutputParams.KEY_FILE_QUALITY, model.fileQuality.value ?: 50)
+                    set(OutputParams.KEY_FILE_QUALITY, model.fileQuality.value ?: 90)
                     set(OutputParams.KEY_PRESERVE_AUDIO, if (model.preserveAudio.value == true) 1 else 0)
                     set(OutputParams.KEY_H265, if (model.encodingH265.value == true) 1 else 0)
                     
@@ -882,6 +969,10 @@ class MainActivity : AppCompatActivity() {
                     } else 0
                     set(OutputParams.KEY_MASK_HASH, maskHash)
                 }
+                // Pin only the fields the caller supplied (batch video export:
+                // NONE + full range + 1x + no endless). Everything else —
+                // resolution, transform, stabilization — stays user-controlled.
+                renderOverrides?.applyTo(currentParams)
                 
                 val lastParams = model.lastProcessedParams
                 val hasExistingFile = model.lastGeneratedFilePath?.let { File(it).exists() } ?: false
@@ -956,23 +1047,28 @@ class MainActivity : AppCompatActivity() {
                 // inside getFrame() the render would decode the same 16-bit TIFF/PNG
                 // sequence on a second thread at the same time. Wait for it here.
                 stopPreviewLoopAndJoin()
-                val currentEffect = model.visualEffect.value
+                // A batch video export pins NONE even when the Studio tab still
+                // holds Super Resolution, so it must take the regular render path.
+                val currentEffect = renderOverrides?.effect ?: model.visualEffect.value
                 val isMFSR = currentEffect == Effect.SUPER_RESOLUTION
+                // Clean Stack is the other still-producing effect: it fuses a window of
+                // photos into ONE image, so it takes the still path (MP4 would be a lie).
+                val isCleanStack = currentEffect == Effect.CLEAN_STACK
+                val isStillRender = isMFSR || isCleanStack
                 // Diagnostic: log the render path decision for first-run troubleshooting
-                android.util.Log.d("RenderGuard", "Render trigger: currentEffect=$currentEffect, isMFSR=$isMFSR")
-                // A 16-bit TIFF/PNG sequence keeps its extra bit depth as far as the
-                // fusion input, so do not throw the result back through JPEG: PNG is
-                // lossless. (The fused accumulator itself is still 8-bit-valued.)
-                val losslessSource = model.framesInput.value?.isHighBitDepth == true
-                val fileExt = if (isMFSR) (if (losslessSource) "png" else "jpg") else "mp4"
+                android.util.Log.d("RenderGuard", "Render trigger: currentEffect=$currentEffect, isMFSR=$isMFSR, isCleanStack=$isCleanStack")
+                // The still format is chosen by the user (AUTO = DNG for camera RAW,
+                // PNG for 16-bit TIFF/PNG, JPEG for 8-bit sources). MFSR writes the
+                // fused Mat directly, so DNG/PNG/TIFF keep 16-bit precision.
+                val fileExt = if (isStillRender) model.resolvedImageOutputFormat().extension else "mp4"
                 val timestamp = System.currentTimeMillis()
-                val baseName = model.getFormattedExportName(fileExt).substringBeforeLast(".")
+                val baseName = model.getFormattedExportName(fileExt, renderOverrides).substringBeforeLast(".")
                 val outputFile = File(cacheDir, "${baseName}_${timestamp}.${fileExt}")
                 if (outputFile.exists()) {
                     outputFile.delete()
                 }
                 
-                val processor = VideoProcessor(model, this@MainActivity, width, height)
+                val processor = VideoProcessor(model, this@MainActivity, width, height, renderOverrides)
                 model.lastGeneratedFilePath = outputFile.absolutePath
 
                 processor.onProgress = { current, total ->
@@ -991,7 +1087,7 @@ class MainActivity : AppCompatActivity() {
                     RenderService.instance?.updateProgress(current, total, statusText)
                 }
                 
-                // Broadcast progress to MFSRService for background tracking
+                // ETA-aware progress callback (learned ETA)
                 processor.onProgressWithETA = { current, total, statusText, remainingTime ->
                     if (currentRenderJobId == currentJobId) {
                         model.updateProcessingProgress(current, total)
@@ -1000,10 +1096,6 @@ class MainActivity : AppCompatActivity() {
                             model.updateProcessingStatusText(statusText)
                         }
                     }
-                    // Also broadcast to MFSRService LiveData
-                    val progressPercent = if (total > 0) (current * 100 / total) else 0
-                    MFSRService.progressLiveData.postValue(progressPercent)
-                    MFSRService.etaLiveData.postValue(remainingTime)
                 }
                 
                 processor.onBusyStateChanged = { isBusy ->
@@ -1012,25 +1104,98 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 
-                if (isMFSR) {
-                    val totalFrames = input.size
-                    val lastIndex = (totalFrames - 1).coerceAtLeast(0)
+                // Priority 1: the exact frame the user confirmed in the frame picker.
+                // The ViewModel knows whether that position is an image index, a
+                // source frame index, or milliseconds in a rendered preview.
+                val pickedFrameIndex = model.resolveSelectedSourceFrameIndex()
 
-                    // Priority 1: the exact frame the user confirmed in the frame picker.
-                    // The ViewModel knows whether that position is an image index, a
-                    // source frame index, or milliseconds in a rendered preview.
-                    val pickedFrameIndex = model.resolveSelectedSourceFrameIndex()
+                // Priority 2: center of the Tray 1 trim range.
+                val totalFrames = input.size
+                val lastIndex = (totalFrames - 1).coerceAtLeast(0)
+                val trimRange = model.trimRange.value
+                val targetFrameIndex = pickedFrameIndex
+                    ?: if (trimRange != null) {
+                        ((trimRange.first + trimRange.second) / 2).toInt().coerceIn(0, lastIndex)
+                    } else {
+                        (totalFrames / 2).coerceIn(0, lastIndex)
+                    }
 
-                    // Priority 2: center of the Tray 1 trim range.
-                    val trimRange = model.trimRange.value
-
-                    val targetFrameIndex = pickedFrameIndex
-                        ?: if (trimRange != null) {
-                            ((trimRange.first + trimRange.second) / 2).toInt().coerceIn(0, lastIndex)
-                        } else {
-                            (totalFrames / 2).coerceIn(0, lastIndex)
+                if (isCleanStack) {
+                    // Photos only: the engine fuses stills, so a video source has no
+                    // meaningful output. Refuse instead of producing a mislabeled video.
+                    if (input is VideoFramesInput) {
+                        withContext(Dispatchers.Main) {
+                            dismissGenerateDialog()
+                            model.isProcessing.postValue(false)
+                            showToast("\"Clean Stack\" works on photos, not video.")
+                        }
+                    } else {
+                        val cleanProcessor = com.dan.timelapse.clean.CleanStackProcessor(
+                            framesInput = input,
+                            anchorIndex = targetFrameIndex,
+                            maxFrames = model.frameBlending.value ?: 16
+                        )
+                        cleanProcessor.cancelCheck = { model.isProcessingCancelled.value == true }
+                        // The Transform tab (rotation + centre crop) applies to the fused result.
+                        cleanProcessor.outputTransform = model.transformState.value
+                        cleanProcessor.onProgress = { current, progressTotal, status ->
+                            model.updateProcessingProgress(current, progressTotal)
+                            if (status.isNotEmpty()) model.updateProcessingStatusText(status)
+                            // No learned ETA for this effect yet: percent only, no fake time.
+                            model.updateEstimatedTimeRemaining(-1L)
                         }
 
+                        val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+                        val wakeLock = pm.newWakeLock(
+                            android.os.PowerManager.PARTIAL_WAKE_LOCK,
+                            "TimeLapse::CleanStackRender"
+                        )
+                        wakeLock.acquire(30 * 60 * 1000L)
+                        val cleanSuccess = try {
+                            cleanProcessor.process(outputFile, model.resolvedImageOutputFormat())
+                        } finally {
+                            if (wakeLock.isHeld) wakeLock.release()
+                        }
+
+                        withContext(Dispatchers.Main) {
+                            dismissGenerateDialog()
+                            model.isProcessing.postValue(false)
+                            model.isPlaying.postValue(false)
+
+                            if (model.isProcessingCancelled.value == true) {
+                                model.setSaveReady(false)
+                            }
+
+                            if (cleanSuccess) {
+                                // Trust the file the writer produced, never the requested path.
+                                val writtenFile = cleanProcessor.writtenOutputFile ?: outputFile
+                                if (!writtenFile.exists()) {
+                                    Log.e("TimeLapse", "Clean Stack reported success but ${writtenFile.name} is missing")
+                                }
+                                try {
+                                    val toneGen = android.media.ToneGenerator(
+                                        android.media.AudioManager.STREAM_NOTIFICATION, 100
+                                    )
+                                    toneGen.startTone(android.media.ToneGenerator.TONE_PROP_BEEP, 200)
+                                    toneGen.release()
+                                } catch (e: Exception) {}
+                                model.setProcessedImageUri(Uri.fromFile(writtenFile))
+                                model.setProcessedVideo(null)
+                                model.setLastProcessedParams(paramsToSave)
+                                if (!suppressAutoSave && model.autoSaveAfterRender.value == true) {
+                                    model.saveFileToGalleryAsImage(
+                                        writtenFile,
+                                        model.getFormattedExportName(writtenFile.extension)
+                                    )
+                                } else {
+                                    showToast("Clean Stack image ready — tap Save to keep it")
+                                }
+                            } else if (model.isProcessingCancelled.value != true) {
+                                showToast(cleanProcessor.failureMessage ?: "Processing Failed")
+                            }
+                        }
+                    }
+                } else if (isMFSR) {
                     // NEW: Use clean MFSRProcessor. Works for both video and image sequences.
                     val videoUri = input.videoUri
                     
@@ -1072,6 +1237,8 @@ class MainActivity : AppCompatActivity() {
                     // lifecycleScope, but process() keeps rendering. The processor polls
                     // the ViewModel's flag directly through cancelCheck.
                     mfsrProcessor.cancelCheck = { model.isProcessingCancelled.value == true }
+                    // The Transform tab (rotation + crop) applies to the fused result.
+                    mfsrProcessor.outputTransform = model.transformState.value
                     
                     // ── Learned ETA ──────────────────────────────────────────────
                     // The job spans scan -> align -> fuse -> finalize -> save. The
@@ -1148,7 +1315,7 @@ class MainActivity : AppCompatActivity() {
                     val wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "TimeLapse::MFSRRender")
                     wakeLock.acquire(30 * 60 * 1000L)
                     val success = try {
-                        mfsrProcessor.process(outputFile)
+                        mfsrProcessor.process(outputFile, model.resolvedImageOutputFormat())
                     } finally {
                         cancelWatch.cancel()
                         if (wakeLock.isHeld) wakeLock.release()
@@ -1172,22 +1339,20 @@ class MainActivity : AppCompatActivity() {
                         // Reinitialize the video player after MFSR render (torn down by safeTeardown)
                         // so it responds to play/pause when user returns to Source tab.
                         if (input is VideoFramesInput) {
-                            val videoUri = input.videoUri
-                            if (videoUri != null) {
-                                try {
-                                    activeMediaPlayer = null
-                                    binding.videoView.setVideoURI(videoUri)
-                                    binding.videoView.setOnPreparedListener { mp ->
-                                        mp.isLooping = true
-                                        activeMediaPlayer = mp
-                                        val trimStartMs = model.getTrimStartMs()
-                                        mp.seekTo(trimStartMs.toInt())
-                                        mp.pause()
-                                        binding.videoView.setOnPreparedListener(null)
-                                    }
-                                } catch (e: Exception) {
-                                    Log.e("TimeLapse", "Failed to reinit player after MFSR", e)
+                            val sourceVideoUri = input.videoUri
+                            try {
+                                activeMediaPlayer = null
+                                binding.videoView.setVideoURI(sourceVideoUri)
+                                binding.videoView.setOnPreparedListener { mp ->
+                                    mp.isLooping = true
+                                    activeMediaPlayer = mp
+                                    val trimStartMs = model.getTrimStartMs()
+                                    mp.seekTo(trimStartMs.toInt())
+                                    mp.pause()
+                                    binding.videoView.setOnPreparedListener(null)
                                 }
+                            } catch (e: Exception) {
+                                Log.e("TimeLapse", "Failed to reinit player after MFSR", e)
                             }
                         }
                         
@@ -1220,8 +1385,9 @@ class MainActivity : AppCompatActivity() {
                             // so the switch silently did nothing for that effect.)
                             if (!suppressAutoSave && model.autoSaveAfterRender.value == true) {
                                 // The extension follows writtenFile, not this name: a
-                                // 16-bit render is saved as PNG even though the label says jpg.
-                                val fileName = model.getFormattedExportName("jpg")
+                                // 16-bit render is saved as PNG/DNG even though the
+                                // label may have been built before the format changed.
+                                val fileName = model.getFormattedExportName(writtenFile.extension)
                                 model.saveFileToGalleryAsImage(writtenFile, fileName)
                             } else if (isMFSR) {
                                 // Auto-save is off — leave the render in the Save tab so it
@@ -1230,7 +1396,7 @@ class MainActivity : AppCompatActivity() {
                             }
                             
                         } else if (model.isProcessingCancelled.value != true) {
-                            showToast("Processing Failed")
+                            showToast(mfsrProcessor.failureMessage ?: "Processing Failed")
                         }
                     }
                 } else {
@@ -1245,7 +1411,15 @@ class MainActivity : AppCompatActivity() {
                     // because the audio mux and the gallery write below are part of
                     // the same work and are what the old ETA reported as "0s left".
                     val etaJob = processor.etaJob
-                    etaJob?.beginPhase(com.dan.timelapse.eta.EtaPhase.MUX, 1.0)
+                    // Plan and measure MUX only when an audio mux will actually run;
+                    // otherwise the phase would train the rate from UI/retriever time.
+                    val sourceHasAudio = com.dan.timelapse.eta.EtaSpecs.shouldPlanMux(
+                        preserveAudio = model.preserveAudio.value == true,
+                        sourceIsVideo = model.framesInput.value is com.dan.timelapse.framesinput.VideoFramesInput
+                    )
+                    if (sourceHasAudio) {
+                        etaJob?.beginPhase(com.dan.timelapse.eta.EtaPhase.MUX, 1.0)
+                    }
                     
                     withContext(Dispatchers.Main) {
                         dismissGenerateDialog()
@@ -1292,14 +1466,13 @@ class MainActivity : AppCompatActivity() {
                             model.setProcessedImageUri(null)
                             
                             if (model.preserveAudio.value == true) {
-                                val input = model.framesInput.value
-                                if (input is com.dan.timelapse.framesinput.VideoFramesInput) {
-                                    val sourceUri = input.videoUri
-                                    if (sourceUri != null) {
+                                val sourceInput = model.framesInput.value
+                                if (sourceInput is com.dan.timelapse.framesinput.VideoFramesInput) {
+                                    val sourceUri = sourceInput.videoUri
                                         // showToast("Syncing audio to time-lapse...")
                                         val speedMultiplier = model.speedMultiplier.value ?: 1
                                         val outputFps = (model.outputFps.value ?: 30).coerceAtLeast(1)
-                                        val sourceFps = input.fps.coerceAtLeast(1)
+                                        val sourceFps = sourceInput.fps.coerceAtLeast(1)
 
                                         // Derive the audio stretch from the frame counts that
                                         // were ACTUALLY encoded. speedMultiplier alone is wrong
@@ -1309,7 +1482,7 @@ class MainActivity : AppCompatActivity() {
                                         val trimStartMs = model.getTrimStartMs()
                                         var trimEndMs = model.getTrimEndMs()
                                         if (trimEndMs == Long.MAX_VALUE || trimEndMs <= trimStartMs) {
-                                            trimEndMs = input.size.toLong() * 1000L / sourceFps
+                                            trimEndMs = sourceInput.size.toLong() * 1000L / sourceFps
                                         }
                                         val sourceDurationMs = (trimEndMs - trimStartMs).coerceAtLeast(1L)
                                         val renderedDurationMs = renderedFrames * 1000.0 / outputFps
@@ -1333,7 +1506,6 @@ class MainActivity : AppCompatActivity() {
                                         } else {
                                             // showToast("No audio track found, keeping silent video")
                                         }
-                                    }
                                 }
                             }
                             
@@ -1389,7 +1561,7 @@ class MainActivity : AppCompatActivity() {
                 
                 val input = model.framesInput.value
                 if (input == null) {
-                    showToast("No media loaded")
+                    showToast(getString(R.string.no_media_loaded))
                     return@observe
                 }
 
@@ -1400,11 +1572,11 @@ class MainActivity : AppCompatActivity() {
                 // 1. Setup the Dialog UI
                 val dialogView = layoutInflater.inflate(R.layout.dialog_generate, null)
                 val fullResTitle = dialogView.findViewById<android.widget.TextView>(R.id.dialogTitle)
-                fullResTitle?.text = "Rendering Full-Res Image"
+                fullResTitle?.text = getString(R.string.rendering_full_res)
                 dialogView.findViewById<android.view.View>(R.id.btnCancel)?.visibility = android.view.View.GONE
                 
                 val progressText = dialogView.findViewById<android.widget.TextView>(R.id.progressText)
-                progressText?.text = "Processing..."
+                progressText?.text = getString(R.string.processing)
                 
                 // Convert to a determinate progress bar
                 val progressBar = dialogView.findViewById<com.google.android.material.progressindicator.LinearProgressIndicator>(R.id.progressBar)
@@ -1412,7 +1584,7 @@ class MainActivity : AppCompatActivity() {
                 progressBar?.max = 100
                 progressBar?.progress = 0
                 
-                val fullResDialog = androidx.appcompat.app.AlertDialog.Builder(this@MainActivity, R.style.Theme_TimeLapse_Dialog)
+                val fullResDialog = com.google.android.material.dialog.MaterialAlertDialogBuilder(this@MainActivity)
                     .setView(dialogView)
                     .setCancelable(false)
                     .create()
@@ -1421,7 +1593,7 @@ class MainActivity : AppCompatActivity() {
                 // 2. Attach Live Progress Observer
                 val progressObserver = androidx.lifecycle.Observer<Int> { progress ->
                     progressBar?.progress = progress
-                    progressText?.text = "Processing... $progress%"
+                    progressText?.text = getString(R.string.processing_percent, progress)
                 }
                 model.renderProgress.observe(this@MainActivity, progressObserver)
                 
@@ -1429,12 +1601,21 @@ class MainActivity : AppCompatActivity() {
                 var fullResEtaJob: com.dan.timelapse.eta.EtaJob? = null
                 lifecycleScope.launch(Dispatchers.IO) {
                     var success = false
-                    val tempImageFile = File(cacheDir, "full_res_render_${System.currentTimeMillis()}.jpg")
-                    // The MFSR processor redirects a 16-bit result to a sibling .png (a
-                    // JPEG target clips CV_16U to white). Everything below must use the
-                    // file it actually wrote, not the requested path.
+                    val tempImageFile = File(
+                        cacheDir,
+                        "full_res_render_${System.currentTimeMillis()}." +
+                            model.resolvedImageOutputFormat().extension
+                    )
+                    // The still writer chooses DNG/PNG/TIFF/JPEG from the target
+                    // extension; a 16-bit result written as DNG/PNG/TIFF keeps its
+                    // precision, while an explicit JPEG target is converted to 8-bit.
+                    // Everything below must use the file it actually wrote, not the
+                    // requested path.
                     var outputImageFile = tempImageFile
-                    
+                    // Set by a still path that failed for a specific reason (e.g. Clean
+                    // Stack refused a video source) so the user sees that, not a generic toast.
+                    var stillFailureMessage: String? = null
+
                     try {
                         val videoUri = input.videoUri
                         val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
@@ -1453,7 +1634,49 @@ class MainActivity : AppCompatActivity() {
 
                         val currentEffect = model.visualEffect.value ?: com.dan.timelapse.Effect.NONE
                         
-                        if (currentEffect == com.dan.timelapse.Effect.SUPER_RESOLUTION) {
+                        if (currentEffect == com.dan.timelapse.Effect.CLEAN_STACK) {
+                            // PATH A2: Clean Stack still fusion (photos only). The
+                            // anchor is the picked frame; the engine fuses a window
+                            // around it into one 1x image.
+                            if (input is VideoFramesInput) {
+                                stillFailureMessage = "Clean Stack works on photos, not video."
+                            } else {
+                                val cleanProcessor = com.dan.timelapse.clean.CleanStackProcessor(
+                                    framesInput = input,
+                                    anchorIndex = targetFrameIndex,
+                                    maxFrames = model.frameBlending.value ?: 16
+                                )
+                                cleanProcessor.cancelCheck = { model.isProcessingCancelled.value == true }
+                                // The Transform tab (rotation + crop) applies to the fused result.
+                                cleanProcessor.outputTransform = model.transformState.value
+                                cleanProcessor.onProgress = { current, progressTotal, status ->
+                                    runOnUiThread {
+                                        val percent = if (progressTotal > 0) {
+                                            current * 100 / progressTotal
+                                        } else 0
+                                        progressBar?.progress = percent
+                                        progressText?.text = status
+                                        model.updateRenderProgress(percent)
+                                    }
+                                }
+
+                                val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+                                val wakeLock = pm.newWakeLock(
+                                    android.os.PowerManager.PARTIAL_WAKE_LOCK,
+                                    "TimeLapse::FullResRender"
+                                )
+                                wakeLock.acquire(30 * 60 * 1000L)
+                                try {
+                                    success = cleanProcessor.process(
+                                        tempImageFile, model.resolvedImageOutputFormat()
+                                    )
+                                    cleanProcessor.writtenOutputFile?.let { outputImageFile = it }
+                                    if (!success) stillFailureMessage = cleanProcessor.failureMessage
+                                } finally {
+                                    if (wakeLock.isHeld) wakeLock.release()
+                                }
+                            }
+                        } else if (currentEffect == com.dan.timelapse.Effect.SUPER_RESOLUTION) {
                             // PATH A: MFSR pipeline
                             val mfsrProcessor = if (input is VideoFramesInput && videoUri != null) {
                                 com.dan.timelapse.mfsr.MFSRProcessor.forVideo(
@@ -1475,6 +1698,8 @@ class MainActivity : AppCompatActivity() {
                                 )
                             }
                             mfsrProcessor.cancelCheck = { model.isProcessingCancelled.value == true }
+                            // The Transform tab (rotation + crop) applies to the fused result.
+                            mfsrProcessor.outputTransform = model.transformState.value
 
                             // Learned ETA for the still export, using the same phase
                             // plan as the main Super Resolution render.
@@ -1529,7 +1754,9 @@ class MainActivity : AppCompatActivity() {
                             val wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "TimeLapse::FullResRender")
                             wakeLock.acquire(30 * 60 * 1000L)
                             try {
-                                success = mfsrProcessor.process(tempImageFile)
+                                success = mfsrProcessor.process(
+                                    tempImageFile, model.resolvedImageOutputFormat()
+                                )
                                 mfsrProcessor.writtenOutputFile?.let { outputImageFile = it }
                             } finally {
                                 if (wakeLock.isHeld) wakeLock.release()
@@ -1569,6 +1796,15 @@ class MainActivity : AppCompatActivity() {
 
                             processor.onProgress = { current, total ->
                                 val percent = if (total > 0) (current * 100 / total) else 0
+                                // Drive the still job: without this the estimate stayed
+                                // frozen at the prior for the whole export (F-B9). Work
+                                // is measured in still units (megapixels), so scale the
+                                // delivered-frame fraction into units.
+                                if (total > 0) {
+                                    stillEtaJob?.progress(
+                                        stillUnits * (current.toDouble() / total)
+                                    )
+                                }
                                 val remaining = stillEtaJob?.remainingMs() ?: -1L
                                 runOnUiThread {
                                     progressBar?.progress = percent
@@ -1581,7 +1817,10 @@ class MainActivity : AppCompatActivity() {
                             val wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "TimeLapse::FullResRender")
                             wakeLock.acquire(30 * 60 * 1000L)
                             try {
-                                success = processor.renderHighResSnapshot(targetFrameIndex, tempImageFile)
+                                success = processor.renderHighResSnapshot(
+                                    targetFrameIndex, tempImageFile,
+                                    model.resolvedImageOutputFormat()
+                                )
                             } finally {
                                 if (wakeLock.isHeld) wakeLock.release()
                             }
@@ -1613,13 +1852,15 @@ class MainActivity : AppCompatActivity() {
                                 if (model.pendingFullResAction == "SAVE") {
                                     // This branch IS the Save button. It must save regardless of
                                     // the unrelated "auto-save after Generate" preference.
-                                    val imageName = model.getFormattedExportName("jpg")
+                                    val imageName = model.getFormattedExportName(outputImageFile.extension)
                                     model.saveFileToGalleryAsImage(outputImageFile, imageName)
 
                                     model.experimentalRefinedUri?.path?.let { refinedPath ->
                                         val refinedFile = java.io.File(refinedPath)
                                         if (refinedFile.exists()) {
-                                            val refinedName = imageName.replace(".jpg", "_REFINED.jpg")
+                                            val refinedName = model.getFormattedExportName(
+                                                "REFINED.${outputImageFile.extension}"
+                                            )
                                             model.saveFileToGalleryAsImage(refinedFile, refinedName)
                                             model.experimentalRefinedUri = null
                                         }
@@ -1631,7 +1872,7 @@ class MainActivity : AppCompatActivity() {
                                     showToast("Full Res Render Complete")
                                 }
                             } else if (!success) {
-                                if (tempImageFile.exists() == false) showToast("Render cancelled or failed.")
+                                showToast(stillFailureMessage ?: "Render cancelled or failed.")
                             }
                             model.pendingFullResAction = null
                         }
@@ -1642,13 +1883,32 @@ class MainActivity : AppCompatActivity() {
 
         model.isProcessing.observe(this) { isProcessing ->
             binding.loadingOverlay.isVisible = isProcessing && generateDialog == null
+            binding.renderProgressOverlay.visibility = if (isProcessing) View.VISIBLE else View.GONE
+            if (!isProcessing) {
+                binding.renderProgressCircle.isIndeterminate = true
+                binding.renderProgressText.text = getString(R.string.render_progress_idle)
+            }
         }
         
         model.isMediaLoading.observe(this) { isLoading ->
             binding.loadingSpinner.visibility = if (isLoading) View.VISIBLE else View.GONE
         }
+
+        // The canvas is a clickable ViewGroup (tap to play/pause), so without a label
+        // TalkBack announced it as an unnamed "Button". Clear it again for the empty
+        // state, whose own overlay already carries a proper description.
+        model.framesInput.observe(this) { input ->
+            binding.videoContainer.contentDescription =
+                if (input != null) getString(R.string.media_canvas_desc) else null
+        }
         
         model.processedVideoUri.observe(this) { uri ->
+            // A render finishing while the user holds the preview must win: release
+            // would otherwise restore the stale original afterwards.
+            if (_previewingOriginal) {
+                _previewingOriginal = false
+                _comparisonOriginalUri = null
+            }
             if (uri != null) {
                 val currentTab = binding.bottomNavigation.selectedItemId
                 val shouldShowRendered = currentTab == R.id.nav_studio || currentTab == R.id.nav_finish
@@ -1715,7 +1975,7 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     if (!isTrayVisible) {
-                        binding.videoSeekBar.visibility = View.VISIBLE
+                        setScrubberVisible(true)
                     }
                     binding.videoContainer.post {
                         if (!isTrayForcedOpen && shouldAutoHideTrayForVideo()) {
@@ -1730,7 +1990,7 @@ class MainActivity : AppCompatActivity() {
                         showOriginalInputForComparison()
                         true
                     }
-                    binding.videoView.setOnTouchListener { v, event ->
+                    binding.videoView.setOnTouchListener { _, event ->
                         if (event.action == MotionEvent.ACTION_UP || event.action == MotionEvent.ACTION_CANCEL) {
                             if (!isPlayingOriginalVideo && model.processedVideoUri.value != null) {
                                 restoreProcessedVideoForComparison()
@@ -1808,14 +2068,28 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 
-                binding.videoSeekBar.visibility = View.GONE
+                setScrubberVisible(false)
             }
         }
         
         model.processingProgress.observe(this) { progress ->
+            val current = progress.first
+            val total = progress.second
+            // The screen-fixed chip is the only progress that remains visible when
+            // the dialog is not in front of the preview.
+            if (binding.renderProgressOverlay.visibility == View.VISIBLE) {
+                if (total > 0) {
+                    val percent = (current * 100 / total).coerceIn(0, 100)
+                    binding.renderProgressCircle.isIndeterminate = false
+                    binding.renderProgressCircle.progress = percent
+                    binding.renderProgressText.text =
+                        getString(R.string.render_progress_value, percent, current, total)
+                } else {
+                    binding.renderProgressCircle.isIndeterminate = true
+                    binding.renderProgressText.text = getString(R.string.render_progress_idle)
+                }
+            }
             generateDialog?.let { dialog ->
-                val current = progress.first
-                val total = progress.second
                 val progressBar = dialog.findViewById<com.google.android.material.progressindicator.LinearProgressIndicator>(R.id.progressBar)
                 if (total > 0) {
                     val percent = if (current >= total) 100 else (current * 100 / total)
@@ -1853,10 +2127,18 @@ class MainActivity : AppCompatActivity() {
         // dead code because ZoomableFrameLayout intercepts every touch.
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_MASK_EDIT_WAS_OPEN, isMaskEditMode)
+    }
+
     override fun onPause() {
         super.onPause()
+        // A hold-to-preview still active when the app leaves the foreground must not
+        // leave the original showing on resume (the finger's ACTION_UP never arrives).
+        if (_previewingOriginal) endOriginalPreview()
         // Never persist a share session: its grant is one-shot and dies with this task.
-        if (model.framesInput.value != null && !isSharedMediaSession) {
+        if (model.framesInput.value != null && !model.isSharedMediaSession) {
             model.saveSession(this)
         }
         trimWatchdogHandler.removeCallbacks(trimWatchdogRunnable)
@@ -1869,6 +2151,12 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (intent.action == RenderService.ACTION_CANCEL_RENDER) {
+            model.cancelProcessing()
+            model.isPlaying.postValue(false)
+            showToast("Cancelling render…")
+            return
+        }
         val payload = parseShareIntent(intent) ?: return
         model.shareIntentConsumed = true
         loadingJob?.cancel()
@@ -1905,12 +2193,23 @@ class MainActivity : AppCompatActivity() {
         // This check MUST live here, not in onCreate: in onCreate the container's flag
         // was always still true (MaskEditFragment's onViewCreated, which disables zoom,
         // has not run yet), so the old onCreate block could never fire.
-        if (!binding.videoContainer.isZoomEnabled) {
-            Log.w("TimeLapse", "Media surface restored with zoom disabled — restoring")
+        // Only a RECREATE with the editor open needs repairing. Zoom is legitimately
+        // disabled in DRAW/ERASE, so the old isZoomEnabled check also fired on every
+        // plain resume (Home mid-draw) and destroyed a live editor.
+        if (maskEditorWasOpenBeforeRecreate && !isMaskEditMode) {
+            maskEditorWasOpenBeforeRecreate = false
+            Log.w("TimeLapse", "Mask editor lost to activity recreation — restoring")
             isMaskEditMode = false
             binding.maskOverlay.visibility = View.GONE
             binding.bottomNavigation.visibility = View.VISIBLE
             restoreMediaSurfaceAfterMaskEditor()
+            // The framework restored MaskEditFragment into the tray; leaving it there
+            // showed a dead editor behind the app's flags.
+            supportFragmentManager.beginTransaction()
+                .replace(R.id.tray_content_holder,
+                    SourceFragment::class.java.getDeclaredConstructor().newInstance())
+                .commitNow()
+            binding.bottomNavigation.selectedItemId = R.id.nav_source
             updateDimmer()
         }
     }
@@ -1927,7 +2226,11 @@ class MainActivity : AppCompatActivity() {
 
             override fun onFling(e1: MotionEvent?, e2: MotionEvent, vX: Float, vY: Float): Boolean {
                 if (model.isProcessing.value == true || isMaskEditMode) return false
-                
+                // While the media is zoomed, a vertical drag is the user panning the
+                // picture. Toggling the tray at the same time double-acted on one
+                // gesture (F-C21).
+                if (binding.videoContainer.scale > 1.01f) return false
+
                 if (Math.abs(vY) > Math.abs(vX) * 2.0f && Math.abs(vY) > 250) {
                     if (vY > 0) { 
                         isTrayForcedOpen = false
@@ -1945,20 +2248,85 @@ class MainActivity : AppCompatActivity() {
         })
     }
     
+    /**
+     * Single owner of the floating scrubber's visibility. It shares its strip with
+     * the tray, so a direct `visibility = VISIBLE` from a load/render callback used
+     * to make it peek out from behind the tray card.
+     */
+    private fun setScrubberVisible(visible: Boolean) {
+        // The scrubber shares its strip with the tray, and it has no place in the
+        // full-screen frame picker or the mask editor (where the nav is hidden, so
+        // its layout_above anchor would also drop it at the top of the screen).
+        val show = visible && !isTrayVisible && !isFrameSelectionMode && !isMaskEditMode
+        binding.scrubberRow.visibility = if (show) View.VISIBLE else View.GONE
+        if (show) {
+            updateScrubberLabel(binding.videoSeekBar.progress, binding.videoSeekBar.max)
+        }
+    }
+
+    /** `0:07` style clock for the scrubber readout. */
+    private fun formatClock(positionMs: Int): String {
+        val totalSec = (positionMs.coerceAtLeast(0) / 1000)
+        return String.format(java.util.Locale.US, "%d:%02d", totalSec / 60, totalSec % 60)
+    }
+
+    /** Updates the time / frame readout beside the scrubber. */
+    private fun updateScrubberLabel(position: Int, duration: Int) {
+        val input = model.framesInput.value
+        binding.videoTimeLabel.text = if (input is ImagesFramesInput) {
+            val total = input.size.coerceAtLeast(1)
+            val current = (position + 1).coerceIn(1, total)
+            "$current / $total"
+        } else {
+            "${formatClock(position)} / ${formatClock(duration)}"
+        }
+    }
+
     private fun showTray() {
         if (model.isProcessing.value == true) return
         if (isTrayVisible) return
         isTrayVisible = true
         isTrayForcedOpen = true
-        binding.trayContainer.translationY = 0f
-        binding.trayContainer.visibility = View.VISIBLE
-        binding.dimmerView.visibility = View.VISIBLE
-        binding.dimmerView.alpha = 0.1f
-        binding.videoSeekBar.visibility = View.GONE
+        // The floating scrubber and the trim slider occupy the same strip. Showing
+        // both made the scrubber peek out from behind the tray card.
+        setScrubberVisible(false)
         binding.videoSeekBar.isEnabled = false
+
+        binding.trayContainer.animate().cancel()
+        binding.trayContainer.visibility = View.VISIBLE
+        binding.trayScroll.scrollTo(0, 0)
+        binding.trayContainer.post {
+            if (!isTrayVisible) return@post
+            val from = if (binding.trayContainer.height > 0) {
+                binding.trayContainer.height.toFloat()
+            } else {
+                resources.displayMetrics.heightPixels * 0.6f
+            }
+            binding.trayContainer.translationY = from
+            binding.trayContainer.animate()
+                .translationY(0f)
+                .setDuration(TRAY_ENTER_MS)
+                .setInterpolator(android.view.animation.DecelerateInterpolator(1.7f))
+                .start()
+        }
+
+        binding.dimmerView.visibility = View.VISIBLE
+        binding.dimmerView.animate().cancel()
+        val target = if (shouldDimCanvas()) 1f else 0f
+        binding.dimmerView.alpha = 0f
+        binding.dimmerView.animate().alpha(target).setDuration(TRAY_FADE_MS).start()
         updateDimmer()
     }
-    
+
+    /** The dimmer only helps when the tray covers part of the media. */
+    private fun shouldDimCanvas(): Boolean {
+        val videoRect = Rect()
+        val trayRect = Rect()
+        binding.videoContainer.getGlobalVisibleRect(videoRect)
+        binding.trayContainer.getGlobalVisibleRect(trayRect)
+        return videoRect.top < trayRect.bottom
+    }
+
     private fun reloadCurrentTrayContent() {
         val currentTabId = binding.bottomNavigation.selectedItemId
         val targetFragmentClass = when (currentTabId) {
@@ -1968,22 +2336,69 @@ class MainActivity : AppCompatActivity() {
             R.id.nav_finish -> FinishFragment::class.java
             else -> return
         }
+        switchTrayContent(targetFragmentClass)
+    }
+
+    /**
+     * Replaces the tray fragment with a short cross-fade and a bounds animation.
+     * Without this the tray popped between four different heights with no cue that
+     * the content had changed.
+     */
+    private fun switchTrayContent(clazz: Class<out androidx.fragment.app.Fragment>, animate: Boolean = true) {
+        if (animate) {
+            val transition = androidx.transition.ChangeBounds()
+                .setDuration(TRAY_SWITCH_MS)
+                .setInterpolator(android.view.animation.DecelerateInterpolator())
+            androidx.transition.TransitionManager.beginDelayedTransition(binding.trayContainer, transition)
+        }
         supportFragmentManager.beginTransaction()
             .setCustomAnimations(0, 0)
-            .replace(R.id.tray_content_holder, targetFragmentClass.getDeclaredConstructor().newInstance())
+            .replace(R.id.tray_content_holder, clazz.getDeclaredConstructor().newInstance())
             .commitNow()
+        // A new tab starts at the top, even if the previous (taller) tray was scrolled.
+        binding.trayScroll.scrollTo(0, 0)
+        if (animate) {
+            binding.trayContentHolder.alpha = 0.2f
+            binding.trayContentHolder.translationY = 6f * resources.displayMetrics.density
+            binding.trayContentHolder.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setDuration(TRAY_ENTER_MS)
+                .setInterpolator(android.view.animation.DecelerateInterpolator(1.4f))
+                .start()
+        }
     }
-    
+
     private fun hideTray() {
         if (isMaskEditMode) return
         if (!isTrayVisible) return
         isTrayVisible = false
         isTrayForcedOpen = false
-        binding.trayContainer.translationY = 2000f
-        binding.trayContainer.visibility = View.GONE
-        binding.dimmerView.visibility = View.GONE
+        binding.trayContainer.animate().cancel()
+        val to = if (binding.trayContainer.height > 0) {
+            binding.trayContainer.height.toFloat()
+        } else {
+            resources.displayMetrics.heightPixels * 0.6f
+        }
+        binding.trayContainer.animate()
+            .translationY(to)
+            .setDuration(TRAY_EXIT_MS)
+            .setInterpolator(android.view.animation.AccelerateInterpolator(1.6f))
+            .withEndAction {
+                if (!isTrayVisible) {
+                    binding.trayContainer.visibility = View.GONE
+                    binding.trayContainer.translationY = 0f
+                }
+            }
+            .start()
+
+        binding.dimmerView.animate().cancel()
+        binding.dimmerView.animate().alpha(0f).setDuration(TRAY_FADE_MS).withEndAction {
+            if (!isTrayVisible) binding.dimmerView.visibility = View.GONE
+        }.start()
+
         if (model.framesInput.value != null && binding.videoView.isVisible) {
-            binding.videoSeekBar.visibility = View.VISIBLE
+            setScrubberVisible(true)
             binding.videoSeekBar.isEnabled = true
         }
         
@@ -2030,6 +2445,7 @@ class MainActivity : AppCompatActivity() {
         binding.videoSeekBar.setOnClickListener { }
         binding.videoSeekBar.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
+                updateScrubberLabel(progress, seekBar?.max ?: 0)
                 if (fromUser) {
                     val input = model.framesInput.value
                     // FIX 2: Add 50ms throttle to prevent UI stutter during fast scrubbing
@@ -2126,11 +2542,9 @@ class MainActivity : AppCompatActivity() {
         isTrayVisible = false
         binding.trayContainer.translationY = 2000f
         binding.trayContainer.visibility = View.GONE
-        
-        binding.trayContainer.setOnClickListener {
-            // Consume click events on the tray to prevent gesture detector from processing them
-            // This prevents the tray from collapsing when clicked
-        }
+        // No click listener on the tray card: making the card clickable turned the
+        // whole panel into one accessibility "button" that swallowed every child's
+        // label. dispatchTouchEvent() consumes taps on the tray background instead.
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
@@ -2157,9 +2571,11 @@ class MainActivity : AppCompatActivity() {
                 // If touch is below top edge of tray, it belongs to the tray
                 if (ev.rawY >= trayScreenY) {
                     isTrayForcedOpen = true
-                    binding.trayContainer.requestFocus()
-                    binding.trayContainer.requestLayout()
-                    return super.dispatchTouchEvent(ev)
+                    // Dispatch to the children (buttons, sliders) but consume the event
+                    // even when no child handles it, so a tap on the tray's background
+                    // cannot fall through to the video surface and toggle playback.
+                    super.dispatchTouchEvent(ev)
+                    return true
                 }
             }
         }
@@ -2168,9 +2584,10 @@ class MainActivity : AppCompatActivity() {
             updateScreenLock()
         }
         
-        if (gestureDetector.onTouchEvent(ev)) {
-            return true
-        }
+        // Feed the detector so a vertical fling can toggle the tray, but never consume
+        // the event: returning true here swallowed the ACTION_UP and the zoomable
+        // container stopped receiving the gesture's tail (F-C21).
+        gestureDetector.onTouchEvent(ev)
 
         return super.dispatchTouchEvent(ev)
     }
@@ -2198,6 +2615,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupNavigation() {
+        // Tapping the active tab collapses the tray; tapping it again restores it.
+        // Material's selected-listener does not fire on a repeat tap of the same item,
+        // so without this the tray could only be dismissed with a swipe or Back.
+        binding.bottomNavigation.setOnItemReselectedListener {
+            if (isMaskEditMode || isFrameSelectionMode) return@setOnItemReselectedListener
+            if (isTrayVisible) hideTray() else showTray()
+        }
+
         binding.bottomNavigation.setOnItemSelectedListener { item ->
             val currentSelectedId = binding.bottomNavigation.selectedItemId
             if (currentSelectedId == item.itemId) {
@@ -2213,10 +2638,10 @@ class MainActivity : AppCompatActivity() {
                 else -> null
             } ?: return@setOnItemSelectedListener false
 
-            supportFragmentManager.beginTransaction()
-                .setCustomAnimations(0, 0)
-                .replace(R.id.tray_content_holder, targetFragmentClass.getDeclaredConstructor().newInstance())
-                .commitNow()
+            switchTrayContent(targetFragmentClass)
+            binding.bottomNavigation.performHapticFeedback(
+                android.view.HapticFeedbackConstants.CONTEXT_CLICK
+            )
 
             isTrayForcedOpen = true
 
@@ -2270,7 +2695,7 @@ class MainActivity : AppCompatActivity() {
                         val safeBmp = ImageLoaderUtils.loadDownsampledBitmapAsync(displayPath, maxDimension = 2048)
                         withContext(Dispatchers.Main) {
                             if (safeBmp != null) {
-                                (binding.mainVideoView as com.dan.timelapse.widgets.TouchImageView).setImageBitmap(safeBmp)
+                                binding.mainVideoView.setImageBitmap(safeBmp)
                             }
                         }
                     }
@@ -2310,7 +2735,7 @@ class MainActivity : AppCompatActivity() {
                         binding.videoView.seekTo(targetPos)
                     }
                     binding.videoSeekBar.progress = targetPos
-                    if (!isTrayVisible) binding.videoSeekBar.visibility = View.VISIBLE
+                    setScrubberVisible(true)
                     if (wasPlaying) {
                         model.isPlaying.postValue(true)
                         mp.start()
@@ -2343,11 +2768,10 @@ class MainActivity : AppCompatActivity() {
                     applyVideoAspectRatio(model.transformState.value?.getAspectRatio())
                     activeMediaPlayer = null
                     binding.videoView.setVideoURI(input.videoUri)
-binding.videoView.setOnPreparedListener { mp ->
-                    mp.isLooping = true
-                    activeMediaPlayer = mp
-                    mp.isLooping = true
-                    if (model.preserveAudio.value != true) mp.setVolume(0f, 0f)
+                    binding.videoView.setOnPreparedListener { mp ->
+                        mp.isLooping = true
+                        activeMediaPlayer = mp
+                        if (model.preserveAudio.value != true) mp.setVolume(0f, 0f)
                         val actualDuration = mp.duration
                         if (actualDuration > 0) binding.videoSeekBar.max = actualDuration
                         videoDuration = actualDuration.toLong()
@@ -2361,7 +2785,7 @@ binding.videoView.setOnPreparedListener { mp ->
                             binding.videoView.seekTo(targetPos)
                         }
                         binding.videoSeekBar.progress = (targetPos - trimStart.toInt()).coerceAtLeast(0)
-                        if (!isTrayVisible) binding.videoSeekBar.visibility = View.VISIBLE
+                        setScrubberVisible(true)
                         if (wasPlaying) {
                             model.isPlaying.postValue(true)
                             mp.start()
@@ -2374,7 +2798,7 @@ binding.videoView.setOnPreparedListener { mp ->
                     binding.videoView.isVisible = false
                     binding.mainVideoView.isVisible = true
                     binding.videoSeekBar.max = input.size - 1
-                    binding.videoSeekBar.visibility = View.VISIBLE
+                    setScrubberVisible(true)
                     val targetFrame = ((input.size - 1) * progressPct).toInt().coerceIn(0, input.size - 1)
                     binding.videoSeekBar.progress = targetFrame
                     displayImageFrame(targetFrame)
@@ -2401,7 +2825,6 @@ binding.videoView.setOnPreparedListener { mp ->
     }
 
     private fun onFileSelected(uri: Uri) {
-        isSharedMediaSession = false
         val currentUri = model.framesInput.value?.videoUri
         if (currentUri != null && currentUri.toString() == uri.toString()) {
             return
@@ -2418,6 +2841,7 @@ binding.videoView.setOnPreparedListener { mp ->
                 }
                 activeMediaPlayer = null
                 model.setFramesInput(input)
+                model.isSharedMediaSession = false
                 // Save only now: saveSession() reads framesInput.videoUri, so saving before
                 // setFramesInput() persisted a null URI and the session never restored.
                 model.saveSession(this@MainActivity)
@@ -2442,10 +2866,12 @@ binding.videoView.setOnPreparedListener { mp ->
                     videoDuration = actualDuration.toLong()
                     binding.videoSeekBar.progress = 0
                     if (!isTrayVisible) {
-                        binding.videoSeekBar.visibility = View.VISIBLE
+                        setScrubberVisible(true)
                     }
                     startPreviewLoop(10)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 showToast("Error loading media: ${e.message}")
             } finally {
@@ -2455,7 +2881,6 @@ binding.videoView.setOnPreparedListener { mp ->
     }
 
     private fun onImagesSelected(uris: List<Uri>) {
-        isSharedMediaSession = false
         uris.forEach { persistUriPermission(it) }
 
         showLoadingDialog("Loading ${uris.size} images...")
@@ -2463,25 +2888,33 @@ binding.videoView.setOnPreparedListener { mp ->
         loadingJob = lifecycleScope.launch {
             try {
                 val input = withContext(Dispatchers.IO) {
+                    // Multi-select arrives in picker order; the render and any frame
+                    // export must follow capture order, like a folder does.
+                    val ordered = com.dan.timelapse.utils.CaptureOrder
+                        .sortByCaptureDate(this@MainActivity, uris)
                     ImagesFramesInput(
-                        uris.map { UriFile.fromSingleUri(this@MainActivity, it)!! },
+                        ordered.map { UriFile.fromSingleUri(this@MainActivity, it)!! },
                         model,
                         onProgress = { current, total, status ->
                             // Probing a big batch is the slowest part of opening
                             // images; without this the dialog sat on "Please wait..."
                             runOnUiThread { updateLoadingDialog(current, total, status) }
-                        }
+                        },
+                        cancelCheck = { !isActive }
                     )
                 }
                 activeMediaPlayer = null
                 model.setFramesInput(input)
+                model.isSharedMediaSession = false
                 // After setFramesInput, so lastMediaUri is the first image, not null.
                 model.saveSession(this@MainActivity)
                 binding.videoView.isVisible = false
                 binding.mainVideoView.isVisible = true
                 binding.videoSeekBar.max = input.size - 1
-                binding.videoSeekBar.visibility = View.VISIBLE
+                setScrubberVisible(true)
                 startPreviewLoop(10)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 showToast("Error loading media: ${e.message}")
             } finally {
@@ -2509,8 +2942,9 @@ binding.videoView.setOnPreparedListener { mp ->
         ) return null
 
         // EXTRA_STREAM is a Uri for SEND, a ParcelableArrayList<Uri> for SEND_MULTIPLE, and
-        // some senders omit it entirely and rely on ClipData. Read it as Any and branch:
-        // getParcelableExtra / getParcelableArrayListExtra each fail for the other shape.
+        // some senders omit it entirely and rely on ClipData. The deprecated Bundle.get is
+        // the only call that accepts both shapes; the typed helpers throw for the other one.
+        @Suppress("DEPRECATION")
         val raw = intent.extras?.get(Intent.EXTRA_STREAM)
         val single = (raw as? Uri)?.toString()
             ?: if (action == Intent.ACTION_VIEW) intent.data?.toString() else null
@@ -2568,7 +3002,7 @@ binding.videoView.setOnPreparedListener { mp ->
                 loadSharedVideo(payload.uris.first())
             }
             ShareIntentRules.Kind.IMAGES -> loadSharedImages(payload.uris)
-            ShareIntentRules.Kind.FOLDER -> onFolderSelected(payload.uris.first())
+            ShareIntentRules.Kind.FOLDER -> onFolderSelected(payload.uris.first(), fromShare = true)
             null -> loadSharedBySniffing(payload.uris)
         }
     }
@@ -2616,7 +3050,7 @@ binding.videoView.setOnPreparedListener { mp ->
         loadingJob = lifecycleScope.launch {
             try {
                 var skipped = 0
-                val input = withContext(Dispatchers.IO) {
+                val loaded = withContext(Dispatchers.IO) {
                     val dir = shareMaterializer.newSessionDir()
                     val files = ArrayList<UriFile>(uris.size)
                     uris.forEachIndexed { index, uri ->
@@ -2639,16 +3073,21 @@ binding.videoView.setOnPreparedListener { mp ->
                     if (files.isEmpty()) {
                         throw java.io.IOException("None of the ${uris.size} shared items could be read")
                     }
-                    ImagesFramesInput(files, model)
+                    Pair(ImagesFramesInput(files, model, cancelCheck = { !isActive }), dir)
                 }
+                val input = loaded.first
+                val shareDir = loaded.second
                 activeMediaPlayer = null
-                isSharedMediaSession = true
+                model.isSharedMediaSession = true
                 model.setFramesInput(input)
                 model.setLastSourceType(MainViewModel.SourceType.IMAGES)
+                // The new input is live: now the previous share's bytes may be deleted.
+                // Purging before the load could delete files the old input was still using.
+                withContext(Dispatchers.IO) { shareMaterializer.purgeOtherSessions(shareDir) }
                 binding.videoView.isVisible = false
                 binding.mainVideoView.isVisible = true
                 binding.videoSeekBar.max = (input.size - 1).coerceAtLeast(0)
-                if (!isTrayVisible) binding.videoSeekBar.visibility = View.VISIBLE
+                setScrubberVisible(true)
                 startPreviewLoop(10)
                 if (skipped == 0) {
                     showToast("Loaded ${input.size} shared $label")
@@ -2662,7 +3101,6 @@ binding.videoView.setOnPreparedListener { mp ->
                 throw e
             } catch (e: Exception) {
                 Log.e("TimeLapse", "Shared image load failed", e)
-                isSharedMediaSession = false
                 showToast("Couldn't load the shared $label")
             } finally {
                 dismissLoadingDialog()
@@ -2679,7 +3117,7 @@ binding.videoView.setOnPreparedListener { mp ->
                 }
                 if (input.size <= 0) throw IllegalStateException("Shared video has no frames")
                 activeMediaPlayer = null
-                isSharedMediaSession = true
+                model.isSharedMediaSession = true
                 model.setFramesInput(input)
                 model.setLastSourceType(MainViewModel.SourceType.VIDEO)
                 binding.videoView.isVisible = true
@@ -2696,14 +3134,13 @@ binding.videoView.setOnPreparedListener { mp ->
                     if (actualDuration > 0) binding.videoSeekBar.max = actualDuration
                     videoDuration = actualDuration.toLong()
                     binding.videoSeekBar.progress = 0
-                    if (!isTrayVisible) binding.videoSeekBar.visibility = View.VISIBLE
+                    setScrubberVisible(true)
                     startPreviewLoop(10)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e("TimeLapse", "Shared video load failed", e)
-                isSharedMediaSession = false
                 showToast("Couldn't load the shared video")
             } finally {
                 dismissLoadingDialog()
@@ -2711,8 +3148,8 @@ binding.videoView.setOnPreparedListener { mp ->
         }
     }
 
-    private fun onFolderSelected(uri: Uri) {
-        isSharedMediaSession = false
+    private fun onFolderSelected(uri: Uri, fromShare: Boolean = false) {
+        model.isSharedMediaSession = fromShare
         persistUriPermission(uri)
         model.setLastSourceType(MainViewModel.SourceType.FOLDER)
         
@@ -2724,11 +3161,14 @@ binding.videoView.setOnPreparedListener { mp ->
                     val folderUriFile = UriFile.fromTreeUri(this@MainActivity, uri) 
                         ?: throw Exception("Could not parse Folder URI")
                     
-                    ImagesFramesInput.fromFolder(folderUriFile, model) { current, total, status ->
-                        runOnUiThread {
-                            updateLoadingDialog(current, total, status)
-                        }
-                    }
+                    ImagesFramesInput.fromFolder(
+                        folderUriFile,
+                        model,
+                        onProgress = { current, total, status ->
+                            runOnUiThread { updateLoadingDialog(current, total, status) }
+                        },
+                        cancelCheck = { !isActive }
+                    )
                 }
                 activeMediaPlayer = null
                 model.setFramesInput(input)
@@ -2738,7 +3178,7 @@ binding.videoView.setOnPreparedListener { mp ->
                 binding.videoView.isVisible = false
                 binding.mainVideoView.isVisible = true
                 binding.videoSeekBar.max = input.size - 1
-                binding.videoSeekBar.visibility = View.VISIBLE
+                setScrubberVisible(true)
                 startPreviewLoop(10)
                 
                 binding.videoContainer.post {
@@ -2746,6 +3186,8 @@ binding.videoView.setOnPreparedListener { mp ->
                         hideTray()
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e("MainActivity", "Folder load failed", e)
                 showToast("Folder Error: ${e.localizedMessage ?: "Unknown"}")
@@ -2764,9 +3206,9 @@ binding.videoView.setOnPreparedListener { mp ->
 
         val dialogView = layoutInflater.inflate(R.layout.dialog_generate, null)
         dialogView.findViewById<TextView>(R.id.dialogTitle).text = title
-        dialogView.findViewById<TextView>(R.id.progressText).text = "Please wait..."
+        dialogView.findViewById<TextView>(R.id.progressText).text = getString(R.string.please_wait)
         
-        loadingDialog = AlertDialog.Builder(this, R.style.Theme_TimeLapse_Dialog)
+        loadingDialog = com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
             .setView(dialogView)
             .setCancelable(false)
             .create()
@@ -2774,7 +3216,7 @@ binding.videoView.setOnPreparedListener { mp ->
         dialogView.findViewById<com.google.android.material.button.MaterialButton>(R.id.btnCancel).setOnClickListener {
             loadingJob?.cancel()
             dismissLoadingDialog()
-            showToast("Loading cancelled")
+            showToast(getString(R.string.loading_cancelled))
         }
         
         loadingDialog?.show()
@@ -2838,6 +3280,10 @@ binding.videoView.setOnPreparedListener { mp ->
             // A load cancelled halfway must not teach a rate for the items it
             // never reached: duration / full unit count would look slow forever.
             if (loadingEtaLastFraction >= 0.8) {
+                // Cancelled at 80-99%: shrink the denominator to the work that
+                // actually ran before finishing, otherwise the unvisited tail is
+                // charged to the elapsed time (~15% slow bias).
+                job.shrinkCurrentPhaseTo(loadingEtaLastFraction)
                 job.finish(true)
                 Log.i("EtaEngine", "load done: ${job.summaryLine()}")
             } else {
@@ -2967,20 +3413,20 @@ binding.videoView.setOnPreparedListener { mp ->
     fun applyVideoRotation(degrees: Int) {
         if (!isPlayingOriginalVideo) {
             binding.videoView.setVideoRotation(0)
-            (binding.mainVideoView as TouchImageView).setRotationDegrees(0)
+            binding.mainVideoView.setRotationDegrees(0)
         } else {
             binding.videoView.setVideoRotation(degrees)
-            (binding.mainVideoView as TouchImageView).setRotationDegrees(degrees)
+            binding.mainVideoView.setRotationDegrees(degrees)
         }
     }
 
     fun applyVideoAspectRatio(ratio: Float?) {
         if (!isPlayingOriginalVideo) {
             binding.videoView.setAspectRatio(null)
-            (binding.mainVideoView as TouchImageView).setAspectRatio(null)
+            binding.mainVideoView.setAspectRatio(null)
         } else {
             binding.videoView.setAspectRatio(ratio)
-            (binding.mainVideoView as TouchImageView).setAspectRatio(ratio)
+            binding.mainVideoView.setAspectRatio(ratio)
         }
     }
     
@@ -3045,7 +3491,7 @@ binding.videoView.setOnPreparedListener { mp ->
             }
         } else if (input is ImagesFramesInput) {
             binding.videoSeekBar.max = input.size - 1
-            binding.videoSeekBar.visibility = View.VISIBLE
+            setScrubberVisible(true)
             
             val previewFps = model.previewFps.value ?: 30
             val frameDelayMs = 1000 / previewFps
@@ -3165,6 +3611,7 @@ binding.videoView.setOnPreparedListener { mp ->
         binding.frameSelectorOverlay.isVisible = true
         binding.bottomNavigation.isVisible = false
         hideTray()
+        setScrubberVisible(false)
         stopPreviewLoop()
 
         val processedUri = model.processedVideoUri.value
@@ -3268,7 +3715,14 @@ binding.videoView.setOnPreparedListener { mp ->
             val totalSeconds = positionMs / 1000
             val minutes = totalSeconds / 60
             val secs = totalSeconds % 60
-            binding.textFrameInfo.text = String.format("Frame %d/%d (%02d:%02d)", currentFrame, totalVideoFrames, minutes, secs)
+            binding.textFrameInfo.text = String.format(
+                java.util.Locale.US,
+                getString(R.string.frame_info_format),
+                currentFrame,
+                totalVideoFrames,
+                minutes,
+                secs
+            )
         }
     }
     
@@ -3403,7 +3857,10 @@ binding.videoView.setOnPreparedListener { mp ->
             val uri = androidx.core.content.FileProvider.getUriForFile(this@MainActivity, "${packageName}.provider", file)
             withContext(kotlinx.coroutines.Dispatchers.Main) {
                 val intent = Intent(Intent.ACTION_SEND).apply {
-                    type = "image/jpeg"
+                    // DNG/PNG/TIFF must not be advertised as JPEG: the receiving app
+                    // picks its decoder from this type.
+                    type = com.dan.timelapse.output.ImageFormatRules
+                        .mimeForExtension(file.extension)
                     putExtra(Intent.EXTRA_STREAM, uri)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
@@ -3454,6 +3911,15 @@ binding.videoView.setOnPreparedListener { mp ->
         val iconRes = if (isPlayingOriginalVideo) R.drawable.ic_media_play else R.drawable.ic_movie
         binding.tabStatusIcon.setImageResource(iconRes)
         binding.tabStatusText.text = status
+        // Keep the pill in the visible canvas. Centred on the whole window it landed
+        // on top of a tall tray (the effect picker and the mask editor did this on a
+        // 640 dp screen).
+        val lift = if (isTrayVisible) {
+            binding.trayContainer.height / 2f + binding.bottomNavigation.height / 2f
+        } else {
+            0f
+        }
+        binding.tabStatusToast.translationY = -lift
         binding.tabStatusToast.visibility = View.VISIBLE
         binding.tabStatusToast.alpha = 1f
         tabStatusToastRunnable = Runnable {
@@ -3530,7 +3996,14 @@ binding.videoView.setOnPreparedListener { mp ->
     }
 
     fun onOpenLastSelection() {
-        isSharedMediaSession = false
+        // Loading a session replaces framesInput. A running render reads it on the
+        // render thread, so the source must not vanish under it — shares are refused
+        // for exactly the same reason.
+        if (model.isProcessing.value == true) {
+            showToast("Finish or cancel the current render before loading another session")
+            return
+        }
+        model.isSharedMediaSession = false
         model.isUserPaused = false
         val (uri, _) = model.loadLastSession(this)
         if (uri != null) {
@@ -3585,9 +4058,17 @@ binding.videoView.setOnPreparedListener { mp ->
             return
         } catch (e: Exception) {
             Log.e("TimeLapse", "Video session restore failed ($uri)", e)
+            val stillGranted = isUriAccessible(uri)
+            val exhausted = model.noteRestoreFailure(this@MainActivity)
             withContext(Dispatchers.Main + NonCancellable) {
-                clearSavedSession()
-                showToast("Cannot access last file (permission may have been revoked)")
+                if (!stillGranted || exhausted) clearSavedSession()
+                showToast(
+                    when {
+                        !stillGranted -> "Cannot access last file (permission may have been revoked)"
+                        exhausted -> "Could not restore the last session — cleared after repeated failures"
+                        else -> "Cannot access video right now — session kept"
+                    }
+                )
             }
             return
         }
@@ -3595,6 +4076,7 @@ binding.videoView.setOnPreparedListener { mp ->
             try {
                 activeMediaPlayer = null
                 model.setFramesInput(inputObj)
+                model.noteRestoreSuccess(this@MainActivity)
                 binding.videoView.isVisible = true
                 binding.mainVideoView.isVisible = false
                 applyVideoRotation(model.rotation.value ?: 0)
@@ -3612,11 +4094,10 @@ binding.videoView.setOnPreparedListener { mp ->
                     videoDuration = actualDuration.toLong()
                     binding.videoSeekBar.progress = 0
                     if (!isTrayVisible) {
-                        binding.videoSeekBar.visibility = View.VISIBLE
+                        setScrubberVisible(true)
                     }
                     startPreviewLoop(10)
                 }
-                showToast("Restored: ${inputObj.name}")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: FileNotFoundException) {
@@ -3636,18 +4117,42 @@ binding.videoView.setOnPreparedListener { mp ->
         // session) only has the one. Restoring just `uri` reopened 50 photos as 1 frame.
         val restoreUris = model.lastMediaUris.value?.takeIf { it.isNotEmpty() } ?: listOf(uri)
 
+        val loadedBatch: Triple<List<UriFile>, Int, Int>
         val inputObj: ImagesFramesInput
         try {
             // UriFile.fromSingleUri runs a content query per URI and the constructor
             // probes up to 100 frames (stream opens + bounds decodes). All of that used
             // to run inside withContext(Main): a multi-second main-thread block, i.e. an
             // ANR risk on a slow DocumentsProvider.
-            inputObj = withContext(Dispatchers.IO) {
-                val uriFiles = restoreUris.map { u ->
-                    UriFile.fromSingleUri(this@MainActivity, u)
-                        ?: throw FileNotFoundException("Image URI not found: $u")
+            //
+            // Skip-and-report: one expired grant must not throw away the whole batch.
+            // Android caps persisted grants, so large multi-selects WILL lose a URI.
+            val loaded = withContext(Dispatchers.IO) {
+                val uriFiles = ArrayList<UriFile>(restoreUris.size)
+                var missing = 0
+                var transient = 0
+                for (u in restoreUris) {
+                    try {
+                        val file = UriFile.fromSingleUri(this@MainActivity, u)
+                        if (file != null) uriFiles.add(file) else missing++
+                    } catch (e: FileNotFoundException) {
+                        missing++
+                    } catch (e: IOException) {
+                        // Provider outage: the URI may return. Do not drop it.
+                        transient++
+                    }
                 }
-                ImagesFramesInput(uriFiles, model)
+                if (uriFiles.isEmpty()) {
+                    if (missing > 0) {
+                        throw FileNotFoundException("No image URI in the session could be opened")
+                    }
+                    throw IOException("Storage unavailable for every image in the session")
+                }
+                Triple(uriFiles, missing, transient)
+            }
+            loadedBatch = loaded
+            inputObj = withContext(Dispatchers.IO) {
+                ImagesFramesInput(loaded.first, model, cancelCheck = { !isActive })
             }
         } catch (e: CancellationException) {
             throw e
@@ -3663,22 +4168,49 @@ binding.videoView.setOnPreparedListener { mp ->
             return
         } catch (e: Exception) {
             Log.e("TimeLapse", "Image session restore failed ($uri)", e)
-            clearSavedSession()
-            withContext(Dispatchers.Main + NonCancellable) { showToast("Failed to restore image session") }
+            val stillGranted = isUriAccessible(uri)
+            val exhausted = model.noteRestoreFailure(this@MainActivity)
+            if (!stillGranted || exhausted) clearSavedSession()
+            withContext(Dispatchers.Main + NonCancellable) {
+                showToast(
+                    when {
+                        !stillGranted -> "Failed to restore image session"
+                        exhausted -> "Could not restore the last session — cleared after repeated failures"
+                        else -> "Cannot access images right now — session kept"
+                    }
+                )
+            }
             return
         }
 
         withContext(Dispatchers.Main) {
             activeMediaPlayer = null
             model.setFramesInput(inputObj)
+            model.noteRestoreSuccess(this@MainActivity)
             binding.videoView.isVisible = false
             binding.mainVideoView.isVisible = true
             binding.videoSeekBar.max = inputObj.size - 1
             if (!isTrayVisible) {
-                binding.videoSeekBar.visibility = View.VISIBLE
+                setScrubberVisible(true)
             }
             if (restoreUris.size > 1) {
-                showToast("Restored ${inputObj.size} images")
+                val missingUris = loadedBatch.second
+                val transientUris = loadedBatch.third
+                val batchReport = RestoreBatch.report(inputObj.size, missingUris, transientUris)
+                if (batchReport != null) {
+                    showToast(batchReport)
+                    // Rewrite the persisted list without the permanently dead URIs so
+                    // the next launch does not re-walk them. A transient failure is NOT
+                    // dropped: its provider may come back.
+                    if (RestoreBatch.shouldReplacePersistedSelection(
+                            inputObj.size, missingUris, transientUris
+                        )
+                    ) {
+                        model.saveSession(this@MainActivity)
+                    }
+                } else {
+                    showToast("Restored ${inputObj.size} images")
+                }
             }
             startPreviewLoop(10)
         }
@@ -3693,9 +4225,14 @@ binding.videoView.setOnPreparedListener { mp ->
                 withContext(Dispatchers.Main) {
                     showLoadingDialog("Restoring folder...")
                 }
-                val inputObj = ImagesFramesInput.fromFolder(folderUriFile, model) { current, total, status ->
-                    runOnUiThread { updateLoadingDialog(current, total, status) }
-                }
+                val inputObj = ImagesFramesInput.fromFolder(
+                    folderUriFile,
+                    model,
+                    onProgress = { current, total, status ->
+                        runOnUiThread { updateLoadingDialog(current, total, status) }
+                    },
+                    cancelCheck = { !isActive }
+                )
                 withContext(Dispatchers.Main) {
                     dismissLoadingDialog()
                 }
@@ -3708,13 +4245,13 @@ binding.videoView.setOnPreparedListener { mp ->
                 withContext(Dispatchers.Main) {
                     activeMediaPlayer = null
                     model.setFramesInput(inputObj)
+                    model.noteRestoreSuccess(this@MainActivity)
                     binding.videoView.isVisible = false
                     binding.mainVideoView.isVisible = true
                     binding.videoSeekBar.max = inputObj.size - 1
                     if (!isTrayVisible) {
-                        binding.videoSeekBar.visibility = View.VISIBLE
+                        setScrubberVisible(true)
                     }
-                    showToast("Restored: ${inputObj.name}")
                     startPreviewLoop(10)
                 }
             } catch (e: CancellationException) {
@@ -3734,10 +4271,25 @@ binding.videoView.setOnPreparedListener { mp ->
                 }
             } catch (e: Exception) {
                 Log.e("TimeLapse", "Folder session restore failed ($uri)", e)
+                val stillGranted = isUriAccessible(uri)
+                val exhausted = model.noteRestoreFailure(this@MainActivity)
                 withContext(Dispatchers.Main + NonCancellable) {
                     dismissLoadingDialog()
-                    clearSavedSession()
-                    showToast("Cannot access last folder (permission may have been revoked)")
+                    when {
+                        !stillGranted -> {
+                            clearSavedSession()
+                            showToast("Cannot access last folder (permission may have been revoked)")
+                        }
+                        exhausted -> {
+                            clearSavedSession()
+                            showToast("Could not restore the last session — cleared after repeated failures")
+                        }
+                        else -> {
+                            // The provider is temporarily unavailable; the grant is
+                            // still live, so keep the session and let the next launch retry.
+                            showToast("Cannot access folder right now — session kept")
+                        }
+                    }
                 }
             }
         }
@@ -3769,19 +4321,7 @@ binding.videoView.setOnPreparedListener { mp ->
         updateDimmer()
         showTray()
     }
-    
-    fun closeMaskEditor() {
-        restoreMediaSurfaceAfterMaskEditor()
-        isMaskEditMode = false
-        binding.bottomNavigation.visibility = View.VISIBLE
-        binding.maskOverlay.visibility = View.GONE
-        showSourceTray()
-        // showTray() returns early when the tray is already visible (it is: the mask
-        // editor opened it), so nothing would re-show the scrim. Without this the tray
-        // stayed open over un-dimmed media until it was closed and reopened.
-        updateDimmer()
-    }
-    
+
     fun closeMaskEditorToTransform() {
         restoreMediaSurfaceAfterMaskEditor()
         isMaskEditMode = false
@@ -3811,18 +4351,20 @@ binding.videoView.setOnPreparedListener { mp ->
     private fun showGenerateDialog() {
         cancelPressCount = 0
         val dialogView = layoutInflater.inflate(R.layout.dialog_generate, null)
-        generateDialog = AlertDialog.Builder(this, R.style.Theme_TimeLapse_Dialog)
+        generateDialog = com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
             .setView(dialogView)
             .setCancelable(false)
             .create()
         val isStabilizing = model.isStabilized.value == true
         val dialogTitle = dialogView.findViewById<TextView>(R.id.dialogTitle)
-        dialogTitle?.text = if (isStabilizing) "Stabilizing & Rendering" else "Rendering"
+        dialogTitle?.text = getString(
+            if (isStabilizing) R.string.rendering_stabilizing else R.string.rendering
+        )
         dialogView.findViewById<com.google.android.material.button.MaterialButton>(R.id.btnCancel).setOnClickListener { button ->
             
             if (model.isProcessingCancelled.value == true) {
                 // SECOND TAP: The native layer is deadlocked. Execute Nuclear Reset.
-                Toast.makeText(this@MainActivity, "Force killing deadlocked process...", Toast.LENGTH_LONG).show()
+                Toast.makeText(this@MainActivity, getString(R.string.force_killing), Toast.LENGTH_LONG).show()
                 
                 val intent = Intent(this@MainActivity, MainActivity::class.java)
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
@@ -3831,19 +4373,18 @@ binding.videoView.setOnPreparedListener { mp ->
             } else {
                 // FIRST TAP: Polite cancellation
                 model.cancelProcessing()
-                dialogTitle?.text = "Cancelling..."
+                dialogTitle?.text = getString(R.string.cancelling)
                 
                 // Visually change the button so the user knows they can tap it again to force quit
                 val cancelBtn = button as com.google.android.material.button.MaterialButton
-                cancelBtn.text = "FORCE CLOSE"
-                cancelBtn.setBackgroundColor(ContextCompat.getColor(this@MainActivity, android.R.color.holo_red_dark))
+                cancelBtn.text = getString(R.string.force_close)
+                cancelBtn.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.colorOnErrorContainer))
+                cancelBtn.backgroundTintList = android.content.res.ColorStateList.valueOf(
+                    ContextCompat.getColor(this@MainActivity, R.color.colorErrorContainer)
+                )
             }
         }
-        
-        dialogView.findViewById<com.google.android.material.button.MaterialButton>(R.id.btnContinueBackground)?.setOnClickListener {
-            android.widget.Toast.makeText(this, "Running in background. You will be notified when complete.", android.widget.Toast.LENGTH_SHORT).show()
-        }
-        
+
         generateDialog?.show()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         
@@ -3910,7 +4451,7 @@ binding.videoView.setOnPreparedListener { mp ->
                 }
             }
             binding.videoSeekBar.isEnabled = true
-            binding.videoSeekBar.visibility = View.VISIBLE
+            setScrubberVisible(true)
         } else if (!isEditingTab && processedImageUri != null) {
             isPlayingOriginalVideo = false
             binding.mainVideoView.visibility = View.VISIBLE
@@ -3926,12 +4467,7 @@ binding.videoView.setOnPreparedListener { mp ->
             model.isPlaying.postValue(false)
             
             binding.videoSeekBar.isEnabled = false
-            binding.videoSeekBar.visibility = View.INVISIBLE
-            
-            model.processedImageUri.value?.path?.let { path ->
-                // Image loading is now handled by processedImageUri.observe - do not duplicate
-                // This prevents double memory usage and UI blocking
-            }
+            setScrubberVisible(false)
         } else if (input != null) {
             isPlayingOriginalVideo = true
             binding.videoView.isVisible = true
@@ -3973,7 +4509,7 @@ binding.videoView.setOnPreparedListener { mp ->
                 applyVideoAspectRatio(model.transformState.value?.getAspectRatio())
             }
             binding.videoSeekBar.isEnabled = true
-            binding.videoSeekBar.visibility = View.VISIBLE
+            setScrubberVisible(true)
         }
     }
     
@@ -4028,6 +4564,78 @@ binding.videoView.setOnPreparedListener { mp ->
         }
         
         _comparisonOriginalUri = null
+    }
+    
+    // G6-28: Hold-to-live-preview - show original while button held, restore on release
+    public var _previewingOriginal = false
+    
+    public fun beginOriginalPreview() {
+        if (_previewingOriginal) return
+        // Guards BEFORE the flag: a missing input/processed URI used to leave the
+        // flag set with nothing shown ("dead" button until an ACTION_UP).
+        val input = model.framesInput.value ?: return
+        val processedUri = model.processedVideoUri.value ?: return
+        // Both videos and image sequences have a rendered preview to compare against.
+        if (input !is VideoFramesInput && input !is ImagesFramesInput) return
+
+        _previewingOriginal = true
+        // Store the current state so we can restore later
+        _comparisonOriginalUri = processedUri
+        isPlayingOriginalVideo = true
+
+        if (input is VideoFramesInput) {
+            binding.videoView.isVisible = true
+            binding.mainVideoView.isVisible = false
+
+            activeMediaPlayer = null
+            binding.videoView.setVideoURI(input.videoUri)
+            binding.videoView.setOnPreparedListener { mp ->
+                mp.isLooping = true
+                activeMediaPlayer = mp
+                val trimStartMs = model.getTrimStartMs()
+                mp.seekTo(trimStartMs.toInt())
+                if (model.preserveAudio.value != true) mp.setVolume(0f, 0f)
+                model.isPlaying.postValue(true)
+                mp.start()
+            }
+        } else if (input is ImagesFramesInput) {
+            // Image sequence: pause the rendered preview and animate the ORIGINAL
+            // frames in the same surface. startPreviewLoop() already owns the
+            // original-sequence slideshow (trim start, preview FPS, looping), so the
+            // hold path only switches which surface is visible.
+            try {
+                if (binding.videoView.isPlaying) binding.videoView.pause()
+            } catch (e: Exception) { }
+            activeMediaPlayer = null
+            binding.videoView.isVisible = false
+            binding.mainVideoView.isVisible = true
+            binding.videoSeekBar.max = (input.size - 1).coerceAtLeast(0)
+
+            if (model.processedImageUri.value != null) {
+                // A full-res still owns the surface; show the original frame statically.
+                val startFrame = ((model.trimRange.value?.first ?: 1f).toInt() - 1)
+                    .coerceIn(0, input.size - 1)
+                displayImageFrame(startFrame)
+            } else {
+                startPreviewLoop(Int.MAX_VALUE)
+            }
+        }
+    }
+    
+    public fun endOriginalPreview() {
+        if (!_previewingOriginal) return
+        _previewingOriginal = false
+
+        // Image sequences run a slideshow job over the still surface; stop it and
+        // hand the surface back to the rendered preview before restoring.
+        if (model.framesInput.value is ImagesFramesInput) {
+            stopPreviewLoop()
+            binding.mainVideoView.isVisible = false
+            binding.videoView.isVisible = true
+        }
+
+        // Restore the rendered video
+        restoreProcessedVideoForComparison()
     }
     
     private fun shouldAutoHideTrayForVideo(): Boolean {
@@ -4112,12 +4720,14 @@ binding.videoView.setOnPreparedListener { mp ->
             previewBitmapPool[i] = null
         }
         
-        // THE FIX: If rendering is in progress, cancel it and wait for cleanup
+        // Cancel a running render, but never sleep on the main thread to "let it
+        // finish". The renderer polls cancelCheck (MainViewModel.cancelProcessing)
+        // and has no suspension points, so a fixed 500 ms wait froze the UI and
+        // still could not guarantee MOOV finalization; the render thread owns its
+        // own stop/finalize and deletes a partial file it cannot complete.
         if (model.isProcessing.value == true) {
             model.cancelProcessing()
             processingJob?.cancel()
-            // Give the VideoProcessor time to finalize the MOOV atom
-            Thread.sleep(500)
         }
         
         // FIX 3: Ensure media destruction runs safely on Main thread

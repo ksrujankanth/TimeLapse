@@ -50,7 +50,55 @@ class TransformFragment : Fragment() {
         super.onViewCreated(view, savedInstanceState)
 
         setupSplitButtons()
+        setupSmoothingSlider()
         observeState()
+    }
+
+    private fun setupSmoothingSlider() {
+        val slider = binding.sliderSmoothing
+        slider.valueFrom = 5f
+        slider.valueTo = 200f
+        slider.stepSize = 5f
+        val initial = (model.stabilizationSmoothing.value ?: 60).coerceIn(5, 200).toFloat()
+        slider.value = initial
+        binding.textSmoothingLabel.text = getString(R.string.smoothing_value, initial.toInt())
+        binding.stabilizationSmoothingGroup.visibility =
+            if (model.isStabilized.value == true) View.VISIBLE else View.GONE
+
+        slider.addOnChangeListener { _, value, fromUser ->
+            binding.textSmoothingLabel.text = getString(R.string.smoothing_value, value.toInt())
+            if (fromUser) model.setStabilizationSmoothing(value.toInt())
+        }
+    }
+
+    private fun applyStabilizeState(enabled: Boolean) {
+        val btn = binding.btnStabilize
+        btn.text = getString(if (enabled) R.string.stabilize_on else R.string.stabilize_off)
+        btn.setIconResource(if (enabled) R.drawable.ic_stabilize else R.drawable.ic_stabilize_off)
+        // An OFF toggle must still look tappable. The old code set alpha 0.5 on a
+        // filled primary button, which read as "disabled".
+        btn.alpha = 1f
+        val primary = androidx.core.content.ContextCompat.getColor(requireContext(), R.color.colorPrimary)
+        val onPrimary = androidx.core.content.ContextCompat.getColor(requireContext(), R.color.colorOnPrimary)
+        val onSurface = androidx.core.content.ContextCompat.getColor(requireContext(), R.color.colorOnSurface)
+        val onSurfaceVariant = androidx.core.content.ContextCompat.getColor(requireContext(), R.color.colorOnSurfaceVariant)
+        val outline = androidx.core.content.ContextCompat.getColor(requireContext(), R.color.colorOutline)
+        if (enabled) {
+            btn.backgroundTintList = android.content.res.ColorStateList.valueOf(primary)
+            btn.setTextColor(onPrimary)
+            btn.iconTint = android.content.res.ColorStateList.valueOf(onPrimary)
+            btn.strokeWidth = 0
+        } else {
+            // Neutral outlined control, not a dimmed primary one: "off" is a valid
+            // state, not a disabled action.
+            btn.backgroundTintList = android.content.res.ColorStateList.valueOf(android.graphics.Color.TRANSPARENT)
+            btn.setTextColor(onSurface)
+            btn.iconTint = android.content.res.ColorStateList.valueOf(onSurfaceVariant)
+            btn.strokeWidth = (resources.displayMetrics.density * 1.2f).toInt()
+            btn.strokeColor = android.content.res.ColorStateList.valueOf(outline)
+        }
+        binding.stabilizationSmoothingGroup.visibility =
+            if (enabled) View.VISIBLE else View.GONE
     }
 
     override fun onPause() {
@@ -149,13 +197,9 @@ class TransformFragment : Fragment() {
             val currentState = model.isStabilized.value ?: false
             val newState = !currentState
             model.setStabilization(newState)
-            
+
             // Explicit UI updates
-            binding.btnStabilize.text = if (newState) "Stabilize: ON" else "Stabilize: OFF"
-            binding.btnStabilize.alpha = if (newState) 1.0f else 0.5f
-            binding.btnStabilize.setIconResource(
-                if (newState) R.drawable.ic_stabilize else R.drawable.ic_stabilize_off
-            )
+            applyStabilizeState(newState)
         }
 
 
@@ -187,12 +231,14 @@ class TransformFragment : Fragment() {
 
         // Observe stabilization state
         model.isStabilized.observe(viewLifecycleOwner) { isEnabled ->
-            val btn = binding.btnStabilize
-            btn.text = if (isEnabled) "Stabilize: ON" else "Stabilize: OFF"
-            btn.alpha = if (isEnabled) 1.0f else 0.5f
-            btn.setIconResource(
-                if (isEnabled) R.drawable.ic_stabilize else R.drawable.ic_stabilize_off
-            )
+            applyStabilizeState(isEnabled)
+        }
+
+        model.stabilizationSmoothing.observe(viewLifecycleOwner) { window ->
+            val value = window.coerceIn(5, 200).toFloat()
+            if (binding.sliderSmoothing.value != value) {
+                binding.sliderSmoothing.value = value
+            }
         }
     }
 

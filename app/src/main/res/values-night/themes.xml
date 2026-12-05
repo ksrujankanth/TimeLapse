@@ -1,41 +1,91 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
-    <!-- Dark Theme -->
+
+    <!-- Dark theme. Mirrors values/themes.xml role for role. -->
     <style name="Theme.TimeLapse" parent="Theme.Material3.Dark.NoActionBar">
-        <!-- Colors -->
+        <!-- Primary -->
         <item name="colorPrimary">@color/colorPrimary</item>
         <item name="colorPrimaryVariant">@color/colorPrimaryVariant</item>
         <item name="colorOnPrimary">@color/colorOnPrimary</item>
+        <item name="colorPrimaryContainer">@color/colorPrimaryContainer</item>
+        <item name="colorOnPrimaryContainer">@color/colorOnPrimaryContainer</item>
+        <!-- Secondary -->
         <item name="colorSecondary">@color/colorSecondary</item>
         <item name="colorOnSecondary">@color/colorOnSecondary</item>
+        <item name="colorSecondaryContainer">@color/colorSecondaryContainer</item>
+        <item name="colorOnSecondaryContainer">@color/colorOnSecondaryContainer</item>
+        <item name="colorTertiary">@color/colorTertiary</item>
+        <item name="colorOnTertiary">@color/colorOnTertiary</item>
+        <!-- Surfaces -->
         <item name="android:colorBackground">@color/colorBackground</item>
         <item name="colorSurface">@color/colorSurface</item>
         <item name="colorOnSurface">@color/colorOnSurface</item>
         <item name="colorOnBackground">@color/colorOnBackground</item>
-        
-        <!-- Status bar -->
-        <item name="android:statusBarColor">@android:color/transparent</item>
-        <item name="android:windowLightStatusBar" tools:targetApi="m">false</item>
-        
-        <!-- Navigation bar -->
+        <item name="colorSurfaceVariant">@color/colorSurfaceVariant</item>
+        <item name="colorOnSurfaceVariant">@color/colorOnSurfaceVariant</item>
+        <item name="colorSurfaceContainerLowest">@color/colorSurfaceContainerLowest</item>
+        <item name="colorSurfaceContainerLow">@color/colorSurfaceContainerLow</item>
+        <item name="colorSurfaceContainer">@color/colorSurfaceContainer</item>
+        <item name="colorSurfaceContainerHigh">@color/colorSurfaceContainerHigh</item>
+        <item name="colorSurfaceContainerHighest">@color/colorSurfaceContainerHighest</item>
+        <item name="colorOutline">@color/colorOutline</item>
+        <item name="colorOutlineVariant">@color/colorOutlineVariant</item>
+        <!-- Error + inverse -->
+        <item name="colorError">@color/colorError</item>
+        <item name="colorOnError">@color/colorOnError</item>
+        <item name="colorErrorContainer">@color/colorErrorContainer</item>
+        <item name="colorOnErrorContainer">@color/colorOnErrorContainer</item>
+        <item name="colorSurfaceInverse">@color/colorSurfaceContainerHighest</item>
+        <item name="colorOnSurfaceInverse">@color/colorOnSurface</item>
+        <!-- Chrome -->
+        <item name="android:windowBackground">@color/colorBackground</item>
+        <item name="android:statusBarColor">@color/canvas_background</item>
+        <item name="android:windowLightStatusBar">false</item>
         <item name="android:navigationBarColor">@color/nav_background</item>
-        <item name="android:windowLightNavigationBar" tools:targetApi="o_mr1">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:enforceStatusBarContrast">false</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+        <!-- Splash -->
+        <item name="android:windowSplashScreenBackground" tools:targetApi="s">@color/colorBackground</item>
+        <item name="android:windowSplashScreenAnimatedIcon" tools:targetApi="s">@drawable/ic_splash_logo</item>
+        <item name="android:windowSplashScreenIconBackgroundColor" tools:targetApi="s">@color/brand_splash</item>
+        <!-- Material component defaults -->
+        <item name="materialAlertDialogTheme">@style/ThemeOverlay.TimeLapse.MaterialAlertDialog</item>
+        <item name="bottomSheetDialogTheme">@style/ThemeOverlay.TimeLapse.BottomSheetDialog</item>
+        <item name="popupMenuStyle">@style/Widget.TimeLapse.PopupMenu</item>
     </style>
-    
+
     <!-- Helper text style - consistent across app -->
     <style name="TextAppearance.TimeLapse.Helper" parent="TextAppearance.Material3.BodySmall">
         <item name="android:textColor">@color/colorHelperText</item>
         <item name="android:textSize">12sp</item>
-        <!-- No extra alpha on top of colorHelperText's own 60%. Compounding one was
-             costing contrast in BOTH themes (dark ~4.1:1, light ~3.0:1 — both below
-             WCAG AA). The colour alone gives ~5.7:1 light / ~6.9:1 dark and still
-             reads as secondary against body text. -->
+        <item name="android:lineSpacingExtra">2sp</item>
+        <!-- No extra alpha on top of colorHelperText: that colour is already the
+             AA-compliant secondary role. Compounding an alpha here dropped the
+             contrast below 4.5:1 in both themes. -->
     </style>
-    
+
     <style name="TextAppearance.TimeLapse.HelperSmall" parent="TextAppearance.Material3.LabelSmall">
         <item name="android:textColor">@color/colorHelperText</item>
         <item name="android:textSize">11sp</item>
-        <!-- No extra alpha: colorHelperText is already 60% onSurface. Compounding a 0.6
-             alpha on top of it left the text at ~24% effective opacity (3.2:1 contrast
-             in dark mode) — nearly invisible. -->
+        <item name="android:letterSpacing">0.02</item>
     </style>
+
+    <style name="TextAppearance.TimeLapse.TrayTitle" parent="TextAppearance.Material3.TitleMedium">
+        <item name="android:textColor">?attr/colorOnSurface</item>
+        <item name="android:textSize">16sp</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:letterSpacing">0</item>
+    </style>
+
+    <style name="TextAppearance.TimeLapse.TrayLabel" parent="TextAppearance.Material3.LabelLarge">
+        <item name="android:textColor">?attr/colorOnSurface</item>
+        <item name="android:textSize">14sp</item>
+        <item name="android:letterSpacing">0.01</item>
+    </style>
+
+    <style name="TextAppearance.TimeLapse.Status" parent="TextAppearance.Material3.LabelMedium">
+        <item name="android:textSize">12sp</item>
+        <item name="android:letterSpacing">0.02</item>
+    </style>
+
 </resources>

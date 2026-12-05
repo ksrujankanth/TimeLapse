@@ -16,23 +16,23 @@ class EndlessCumulativeMotionFramesFilter(nextConsumer: FramesConsumer) : Frames
         super.startFilter()
     }
 
-    override fun consume(index: Int, currentFrame: Mat) {
-        if (outputFrame.empty() || outputFrame.size() != currentFrame.size() || outputFrame.type() != currentFrame.type()) {
-            outputFrame.create(currentFrame.size(), currentFrame.type())
+    override fun consume(index: Int, frame: Mat) {
+        if (outputFrame.empty() || outputFrame.size() != frame.size() || outputFrame.type() != frame.type()) {
+            outputFrame.create(frame.size(), frame.type())
         }
 
         if (firstEverFrame == null) {
-            firstEverFrame = currentFrame.clone()
+            firstEverFrame = frame.clone()
             // Skip index 0 output to avoid the grey/blank initial frame
             return
         } else {
-            if (firstEverFrame!!.empty() || currentFrame.empty() ||
-                firstEverFrame!!.size() != currentFrame.size() || firstEverFrame!!.type() != currentFrame.type()) {
+            if (firstEverFrame!!.empty() || frame.empty() ||
+                firstEverFrame!!.size() != frame.size() || firstEverFrame!!.type() != frame.type()) {
                 // Mismatch, output gray
                 outputFrame.setTo(Scalar(127.0, 127.0, 127.0))
             } else {
                 // Diff currentFrame - firstEverFrame using wrapper for proper error handling
-                ImageTools.generateMotionExtractionFrame(currentFrame, firstEverFrame!!, outputFrame)
+                ImageTools.generateMotionExtractionFrame(frame, firstEverFrame!!, outputFrame)
             }
         }
         next(index, outputFrame)

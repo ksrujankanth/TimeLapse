@@ -65,6 +65,10 @@ class UriFile(
                 // This can happen on some devices when querying a tree URI, return empty list
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to query content resolver for URI: $uriQuery", e)
+                // Do not collapse a provider outage into "no such document": the
+                // session loaders distinguish a transient IOException (keep the
+                // session) from FileNotFoundException (clear it).
+                throw java.io.IOException("Provider unavailable for $uriQuery", e)
             }
 
             cursor?.close()
@@ -104,6 +108,8 @@ class UriFile(
             try {
                 val list = queryUri(context, uri, uri, onlyFirstRecord = true, isTreeUri = false)
                 return if (list.isNotEmpty()) list[0] else null
+            } catch (e: java.io.IOException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "fromSingleUri failed for URI: $uri", e)
             }

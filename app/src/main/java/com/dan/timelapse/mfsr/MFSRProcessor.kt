@@ -7,12 +7,15 @@ import android.os.BatteryManager
 import android.os.Environment
 import android.util.Log
 import com.dan.timelapse.framesinput.FramesInput
+import com.dan.timelapse.output.ImageOutputFormat
+import com.dan.timelapse.raw.RawDecoder
 import org.opencv.android.Utils
 import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.Core
 import org.opencv.core.MatOfDouble
 import org.opencv.core.MatOfInt
+import org.opencv.core.Rect
 import org.opencv.core.Size
 import org.opencv.imgcodecs.Imgcodecs
 import org.opencv.imgproc.Imgproc
@@ -160,6 +163,14 @@ class MFSRProcessor private constructor(
         private set
 
     /**
+     * Human-readable reason the last [process] returned false. The dialog used to
+     * say only "Processing Failed", which hid actionable causes (empty trim window,
+     * undecodable anchor, pass-1/pass-2 mismatch).
+     */
+    var failureMessage: String? = null
+        private set
+
+    /**
      * Live cancel source, polled inside the render loops.
      *
      * The Activity's cancel watcher lives in `lifecycleScope`, so it dies with the
@@ -172,6 +183,50 @@ class MFSRProcessor private constructor(
     var cancelCheck: (() -> Boolean)? = null
 
     private fun shouldCancel(): Boolean = isCancelled || cancelCheck?.invoke() == true
+
+    /**
+     * The Transform tab (rotation + centre crop), applied to the FUSED result.
+     *
+     * The MFSR pipeline never read `MainViewModel.transformState`, so a
+     * super-resolution output silently ignored the rotation and crop the user
+     * had set. Fusion is per-pixel and commutative, so transforming the finished
+     * HR image is identical to transforming every source frame first, at a
+     * fraction of the cost. Set by the Activity; null leaves the frame untouched.
+     */
+    var outputTransform: com.dan.timelapse.MainViewModel.TransformState? = null
+
+    /**
+     * @return the transformed clone, or null when the transform is identity.
+     * The caller owns the returned Mat.
+     */
+    private fun applyOutputTransform(mat: Mat): Mat? {
+        val transform = outputTransform ?: return null
+        var current: Mat? = null
+        val rotationCode = com.dan.timelapse.utils.TransformMath.rotationCode(transform.rotation)
+        if (rotationCode != null) {
+            val rotated = Mat()
+            Core.rotate(mat, rotated, rotationCode)
+            current = rotated
+        }
+        val ratio = transform.getAspectRatio()
+        if (ratio != null && ratio > 0f) {
+            val source = current ?: mat
+            val (w, h) = com.dan.timelapse.utils.TransformMath.centerCropSize(
+                source.cols(), source.rows(), ratio
+            )
+            if (w != source.cols() || h != source.rows()) {
+                val (x, y) = com.dan.timelapse.utils.TransformMath.centerCropOrigin(
+                    source.cols(), source.rows(), w, h
+                )
+                val roi = Mat(source, Rect(x, y, w, h))
+                val cropped = roi.clone()
+                roi.release()
+                current?.release()
+                current = cropped
+            }
+        }
+        return current
+    }
 
     /** Scale actually used for this run (may be lower than the requested value). */
     var renderScale: Float = 1.0f
@@ -254,11 +309,13 @@ class MFSRProcessor private constructor(
         }
     }
 
-    fun process(outputFile: File): Boolean {
+    fun process(outputFile: File, requestedFormat: ImageOutputFormat? = null): Boolean {
+        failureMessage = null
         var enginePtr = 0L
         try {
             val totalFrames = frameSource.totalFrames
             if (totalFrames <= 0) {
+                failureMessage = "The selected source has no frames."
                 Log.e(TAG, "Source has no frames")
                 return false
             }
@@ -281,6 +338,7 @@ class MFSRProcessor private constructor(
             }
             val scanSize = effectiveEnd - effectiveStart + 1
             if (scanSize <= 0) {
+                failureMessage = "The trim range does not overlap the scan window."
                 Log.e(TAG, "Trim bounds [$effectiveTrimStart..$effectiveTrimEnd] do not overlap scan window [$scanStart..$scanEnd]")
                 return false
             }
@@ -329,6 +387,7 @@ class MFSRProcessor private constructor(
             val anchorMat = frameSource.getFrame(safeAnchorIndex)
             if (anchorMat == null || anchorMat.empty()) {
                 anchorMat?.release()
+                failureMessage = "Could not decode the selected anchor frame."
                 Log.e(TAG, "Failed to extract anchor frame at index $safeAnchorIndex")
                 return false
             }
@@ -438,6 +497,7 @@ class MFSRProcessor private constructor(
             // Now: drop only clearly motion-blurred frames (below a relative sharpness floor),
             // keep everything else, and rank by sharpness only.
             if (frameStats.isEmpty()) {
+                failureMessage = "No usable frames in the selected range."
                 Log.e(TAG, "Pre-scan produced no usable frames — releasing anchor")
                 anchorMat.release()
                 return false
@@ -526,21 +586,10 @@ class MFSRProcessor private constructor(
             // (selected + anchor): the anchor is the reference frame and is never
             // aligned or re-splatted, so counting it inflated every later estimate
             // by 1/N (11% on a 10-frame burst).
-            outputMp = inputMp * renderScale.toDouble() * renderScale.toDouble()
             eta?.planUnits(com.dan.timelapse.eta.EtaPhase.ALIGN, selectedIndices.size * inputMp)
-            eta?.planUnits(
-                com.dan.timelapse.eta.EtaPhase.FUSE,
-                selectedIndices.size * (inputMp + outputMp)
-            )
-            eta?.planUnits(com.dan.timelapse.eta.EtaPhase.FINALIZE, outputMp)
-            eta?.planUnits(com.dan.timelapse.eta.EtaPhase.SAVE, outputMp)
-
-            // Save the comparison baseline at the final scale.
-            if (renderScale > 1.0f) saveBaselineBicubic(anchorMat)
 
             // STEP 4: engine
             enginePtr = MFSRNative.createEngine(renderScale, anchorMat.nativeObj)
-            anchorMat.release()
             if (enginePtr == 0L) {
                 Log.e(TAG, "Failed to create MFSR engine")
                 return false
@@ -639,6 +688,9 @@ class MFSRProcessor private constructor(
                 -1
             }
             if (nativeCalls != attempted.size) {
+                failureMessage = "Internal alignment error: the engine recorded " +
+                    "$nativeCalls calls for ${attempted.size} frames; render aborted " +
+                    "to avoid a misaligned image."
                 Log.e(TAG, "Native call count $nativeCalls != attempted ${attempted.size} " +
                         "— aborting to avoid a misaligned replay")
                 MFSRNative.destroyEngine(enginePtr); enginePtr = 0L
@@ -661,6 +713,23 @@ class MFSRProcessor private constructor(
                     Log.w(TAG, "Phase-coverage scale check failed", e)
                 }
             }
+
+            // Units and the comparison baseline must reflect the scale actually
+            // rendered: the phase-coverage veto above can lower it after selection,
+            // and every downstream consumer (FUSE/FINALIZE/SAVE units, progress
+            // weighting, learned rates) reads outputMp.
+            outputMp = inputMp * renderScale.toDouble() * renderScale.toDouble()
+            eta?.planUnits(
+                com.dan.timelapse.eta.EtaPhase.FUSE,
+                selectedIndices.size * (inputMp + outputMp)
+            )
+            eta?.planUnits(com.dan.timelapse.eta.EtaPhase.FINALIZE, outputMp)
+            eta?.planUnits(com.dan.timelapse.eta.EtaPhase.SAVE, outputMp)
+
+            // The baseline is rendered at the final scale. anchorMat stays alive until
+            // here (one frame) because the engine cloned it at createEngine.
+            if (renderScale > 1.0f) saveBaselineBicubic(anchorMat)
+            anchorMat.release()
 
             if (accepted == 0) {
                 // Graceful degradation: nothing could be aligned (e.g. the camera
@@ -686,6 +755,7 @@ class MFSRProcessor private constructor(
             )
 
             var splatProcessed = 0
+            var splatFailed = 0
             // How many pass-2 frames really arrived as CV_16U. `isHighBitDepth` only
             // means "some file decoded as 16-bit"; getFrame16 refuses any frame whose
             // geometry differs from the baseline, so a 16-bit PNG can contain nothing
@@ -723,26 +793,34 @@ class MFSRProcessor private constructor(
                         } finally {
                             frameMat.release()
                         }
+                        splatProcessed++
+                    } else {
+                        splatFailed++
+                        Log.w(TAG, "Pass 2 could not decode frame $frameIndex " +
+                                "(call ordinal $callIndex); skipping it")
                     }
 
-                    splatProcessed++
                     val now = System.currentTimeMillis()
-                    if (now - lastProgressMs > 250 || splatProcessed == splatTotal) {
+                    if (now - lastProgressMs > 250 || callIndex == splatTotal - 1) {
                         lastProgressMs = now
-                        eta?.progress(splatProcessed * fuseUnitsPerFrame)
+                        eta?.progress((callIndex + 1) * fuseUnitsPerFrame)
                         reportPhase(
                             com.dan.timelapse.eta.EtaPhase.FUSE,
-                            splatProcessed.toDouble() / splatTotal.coerceAtLeast(1),
-                            scanSize + framesToProcess + splatProcessed,
-                            "Rendering stabilized frame: $splatProcessed/$splatTotal"
+                            (callIndex + 1).toDouble() / splatTotal.coerceAtLeast(1),
+                            scanSize + framesToProcess + callIndex + 1,
+                            "Rendering stabilized frame: ${callIndex + 1}/$splatTotal"
                         )
                     }
                 }
             }
 
-            Log.i(TAG, "PASS 2 done: $splatProcessed frames replayed" +
-                    if (use16Bit) " ($wideDepthSupplied at CV_16U, " +
-                            "${splatProcessed - wideDepthSupplied} fell back to 8-bit)" else "")
+            val failedNote =
+                if (splatFailed > 0) " ($splatFailed could not be decoded)" else ""
+            val depthNote = if (use16Bit) {
+                " ($wideDepthSupplied at CV_16U, " +
+                    "${splatProcessed - wideDepthSupplied} fell back to 8-bit)"
+            } else ""
+            Log.i(TAG, "PASS 2 done: $splatProcessed frames replayed$failedNote$depthNote")
 
             // STEP 7: finalize
             reportPhase(
@@ -799,6 +877,16 @@ class MFSRProcessor private constructor(
             } finally {
                 grayCheck.release()
             }
+
+            // The Transform tab must reach the fused result too: rotation/crop are
+            // applied once to the HR image (fusion is commutative), and the copy
+            // into `outputMat` keeps every downstream save/preview reference valid.
+            applyOutputTransform(outputMat)?.let { transformed ->
+                transformed.copyTo(outputMat)
+                transformed.release()
+                Log.i(TAG, "Applied Transform tab: ${outputMat.cols()}x${outputMat.rows()}")
+            }
+
             Log.i(TAG, "Output: ${outputMat.cols()}x${outputMat.rows()}, " +
                     "splattedFrames=$accumFrames, holes=$holeCount, " +
                     "density=${String.format(Locale.US, "%.2f", meanDensity)}, " +
@@ -810,67 +898,140 @@ class MFSRProcessor private constructor(
                 com.dan.timelapse.eta.EtaPhase.SAVE, 0.0, totalUnits - 5, "Saving image..."
             )
             eta?.beginPhase(com.dan.timelapse.eta.EtaPhase.SAVE, outputMp)
-            // A CV_16U Mat CANNOT be stored in a JPEG. OpenCV's imwrite fallback does
-            // convertTo(CV_8U) with NO scale factor, so every value >= 1 clips to 255:
-            // the file is a pure-white image while imwrite still returns true. The
-            // target extension is chosen before the real depth is known (the full-res
-            // export path hardcodes .jpg, and the pre-render flag only probes the first
-            // few files), so redirect to a sibling .png instead of silently destroying
-            // the 16-bit result the user asked for.
-            val targetFile = if (outputMat.depth() == CvType.CV_16U &&
-                !outputFile.name.endsWith(".png", ignoreCase = true)) {
-                val png = File(outputFile.parentFile, outputFile.nameWithoutExtension + ".png")
-                Log.w(TAG, "16-bit output cannot be written to ${outputFile.name} " +
-                        "(JPEG clips CV_16U without scaling) — writing ${png.name} instead")
-                png
-            } else {
-                outputFile
+            // The target extension is chosen by the user (JPEG / PNG / TIFF / DNG).
+            // A CV_16U Mat CANNOT be stored in a JPEG: OpenCV's imwrite fallback
+            // converts to CV_8U with NO scale factor, so every value >= 1 clips to
+            // 255. JPEG is therefore an explicit 8-bit conversion, and PNG/TIFF/DNG
+            // keep the full depth.
+            val requestedExt = outputFile.extension.lowercase(Locale.US)
+            val format = requestedFormat ?: ImageOutputFormat.fromExtension(requestedExt)
+            val targetFile: File = when (format) {
+                ImageOutputFormat.DNG ->
+                    if (requestedExt == "dng") outputFile
+                    else File(outputFile.parentFile, outputFile.nameWithoutExtension + ".dng")
+                ImageOutputFormat.TIFF ->
+                    if (requestedExt == "tif" || requestedExt == "tiff") outputFile
+                    else File(outputFile.parentFile, outputFile.nameWithoutExtension + ".tif")
+                ImageOutputFormat.PNG ->
+                    if (requestedExt == "png") outputFile
+                    else File(outputFile.parentFile, outputFile.nameWithoutExtension + ".png")
+                ImageOutputFormat.JPEG ->
+                    if (requestedExt == "jpg" || requestedExt == "jpeg") outputFile
+                    else File(outputFile.parentFile, outputFile.nameWithoutExtension + ".jpg")
+                ImageOutputFormat.AUTO, null ->
+                    if (outputMat.depth() == CvType.CV_16U)
+                        File(outputFile.parentFile, outputFile.nameWithoutExtension + ".png")
+                    else outputFile
             }
-            val params = if (targetFile.name.endsWith(".png", ignoreCase = true)) {
-                MatOfInt(Imgcodecs.IMWRITE_PNG_COMPRESSION, 3)
-            } else {
-                MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, 97)
+
+            var saved = false
+            var writeError: String? = null
+            var eightBit: Mat? = null
+            try {
+                when {
+                    targetFile.name.endsWith(".dng", ignoreCase = true) -> {
+                        // Linear RGB keeps MFSR's above-Nyquist fusion intact. A Bayer
+                        // mosaic would drop green to one sample per original pixel and
+                        // discard exactly the detail MFSR recovered.
+                        writeError = RawDecoder.writeDng(
+                            targetFile.absolutePath, outputMat,
+                            frameSource.rawMetadataSource
+                        )
+                        saved = writeError == null &&
+                            targetFile.exists() && targetFile.length() > 0L
+                    }
+                    targetFile.name.endsWith(".png", ignoreCase = true) -> {
+                        val params = MatOfInt(Imgcodecs.IMWRITE_PNG_COMPRESSION, 3)
+                        try {
+                            saved = Imgcodecs.imwrite(targetFile.absolutePath, outputMat, params)
+                        } finally {
+                            params.release()
+                        }
+                    }
+                    targetFile.name.endsWith(".tif", ignoreCase = true) ||
+                        targetFile.name.endsWith(".tiff", ignoreCase = true) -> {
+                        val params = MatOfInt(Imgcodecs.IMWRITE_TIFF_COMPRESSION, 1)
+                        try {
+                            saved = Imgcodecs.imwrite(targetFile.absolutePath, outputMat, params)
+                        } finally {
+                            params.release()
+                        }
+                    }
+                    else -> {
+                        if (outputMat.depth() == CvType.CV_16U) {
+                            eightBit = Mat()
+                            outputMat.convertTo(eightBit, CvType.CV_8UC3, 1.0 / 257.0)
+                        }
+                        val source = eightBit ?: outputMat
+                        val params = MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, 97)
+                        try {
+                            saved = Imgcodecs.imwrite(targetFile.absolutePath, source, params)
+                        } finally {
+                            params.release()
+                        }
+                    }
+                }
+            } finally {
+                eightBit?.release()
             }
-            val saved = Imgcodecs.imwrite(targetFile.absolutePath, outputMat, params)
 
             if (!saved) {
-                Log.e(TAG, "imwrite failed")
-                params.release()
+                Log.e(TAG, "imwrite failed for ${targetFile.name}" +
+                        (writeError?.let { ": $it" } ?: ""))
+                // Do not leave a truncated DNG/PNG behind for the Save screen to pick up.
+                try { targetFile.delete() } catch (_: Exception) {}
                 outputMat.release()
                 System.gc()
                 return false
             }
             writtenOutputFile = targetFile
-            Log.i(TAG, "Saved raw: ${targetFile.absolutePath} (${outputMat.cols()}x${outputMat.rows()})")
+            Log.i(TAG, "Saved raw: ${targetFile.absolutePath} (${outputMat.cols()}x${outputMat.rows()}, " +
+                    "format=${format ?: "auto"})")
 
-            // 2048px preview for UI display
-            try {
+            // 2048px preview for UI display. Needed only when the target cannot be
+            // decoded by BitmapFactory (DNG/TIFF/16-bit PNG): a JPEG target is already
+            // its own preview, and writing one would leave a duplicate file behind.
+            val needsPreview = !targetFile.name.endsWith(".jpg", ignoreCase = true) &&
+                !targetFile.name.endsWith(".jpeg", ignoreCase = true)
+            if (needsPreview) try {
                 val maxPreviewDim = 2048
                 val ow = outputMat.cols()
                 val oh = outputMat.rows()
-                if (ow > maxPreviewDim || oh > maxPreviewDim) {
-                    val scale = maxPreviewDim.toDouble() / kotlin.math.max(ow, oh)
-                    val previewW = (ow * scale).toInt()
-                    val previewH = (oh * scale).toInt()
-                    val previewMat = Mat()
-                    // A 16-bit output cannot be JPEG-encoded directly.
-                    val previewSource = if (outputMat.depth() == CvType.CV_16U) {
-                        Mat().also { outputMat.convertTo(it, CvType.CV_8UC3, 1.0 / 257.0) }
-                    } else {
-                        outputMat
-                    }
-                    Imgproc.resize(previewSource, previewMat, Size(previewW.toDouble(), previewH.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
-                    if (previewSource !== outputMat) previewSource.release()
-                    val previewFile = File(
-                        targetFile.parent,
-                        "${targetFile.nameWithoutExtension}_preview.jpg"
-                    )
-                    val previewParams = MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, 90)
-                    Imgcodecs.imwrite(previewFile.absolutePath, previewMat, previewParams)
-                    previewParams.release()
-                    previewMat.release()
-                    Log.i(TAG, "Saved preview: ${previewFile.absolutePath} (${previewW}x${previewH})")
+                val scale = kotlin.math.min(
+                    1.0,
+                    maxPreviewDim.toDouble() / kotlin.math.max(ow, oh).coerceAtLeast(1)
+                )
+                val previewW = (ow * scale).toInt().coerceAtLeast(1)
+                val previewH = (oh * scale).toInt().coerceAtLeast(1)
+                val previewMat = Mat()
+                // A 16-bit output cannot be JPEG-encoded directly.
+                val previewSource = if (outputMat.depth() == CvType.CV_16U) {
+                    Mat().also { outputMat.convertTo(it, CvType.CV_8UC3, 1.0 / 257.0) }
+                } else {
+                    outputMat
                 }
+                try {
+                    if (previewW == ow && previewH == oh) {
+                        previewSource.copyTo(previewMat)
+                    } else {
+                        Imgproc.resize(
+                            previewSource, previewMat,
+                            Size(previewW.toDouble(), previewH.toDouble()),
+                            0.0, 0.0, Imgproc.INTER_AREA
+                        )
+                    }
+                } finally {
+                    if (previewSource !== outputMat) previewSource.release()
+                }
+                val previewFile = File(
+                    targetFile.parent,
+                    "${targetFile.nameWithoutExtension}_preview.jpg"
+                )
+                val previewParams = MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, 90)
+                Imgcodecs.imwrite(previewFile.absolutePath, previewMat, previewParams)
+                previewParams.release()
+                previewMat.release()
+                Log.i(TAG, "Saved preview: ${previewFile.absolutePath} (${previewW}x${previewH})")
             } catch (e: Exception) {
                 Log.w(TAG, "Preview generation failed (non-fatal)", e)
             }
@@ -912,7 +1073,6 @@ class MFSRProcessor private constructor(
                 Log.w(TAG, "Log file save failed (non-fatal)", e)
             }
 
-            params.release()
             outputMat.release()
             System.gc()
 

@@ -52,6 +52,100 @@ class MaskView @JvmOverloads constructor(
     
     // Path for smooth drawing
     private val path = Path()
+
+    // Undo/redo history. A full ARGB bitmap for a 12 MP frame is ~48 MB, so the
+    // snapshots are PNG-compressed: a mask is mostly flat black and compresses to
+    // tens of kilobytes. The cap keeps worst-case memory bounded.
+    private val undoStack = java.util.ArrayDeque<ByteArray>()
+    private val redoStack = java.util.ArrayDeque<ByteArray>()
+    private val maxHistory = 12
+    var onHistoryChanged: (() -> Unit)? = null
+
+    fun canUndo(): Boolean = undoStack.isNotEmpty()
+    fun canRedo(): Boolean = redoStack.isNotEmpty()
+
+    /** Snapshot the mask before a programmatic edit (fill, erase, invert). */
+    fun beginEdit() {
+        pushUndoSnapshot()
+    }
+
+    fun undo(): Boolean {
+        if (externalMaskBitmap == null) return false
+        val snapshot = undoStack.pollLast() ?: return false
+        captureSnapshot()?.let { redoStack.addLast(it) }
+        if (!restoreSnapshot(snapshot)) {
+            undoStack.addLast(snapshot)
+            return false
+        }
+        invalidate()
+        onHistoryChanged?.invoke()
+        return true
+    }
+
+    fun redo(): Boolean {
+        if (externalMaskBitmap == null) return false
+        val snapshot = redoStack.pollLast() ?: return false
+        captureSnapshot()?.let { undoStack.addLast(it) }
+        if (!restoreSnapshot(snapshot)) {
+            redoStack.addLast(snapshot)
+            return false
+        }
+        invalidate()
+        onHistoryChanged?.invoke()
+        return true
+    }
+
+    private fun pushUndoSnapshot() {
+        if (externalMaskBitmap == null) return
+        val snapshot = captureSnapshot() ?: return
+        undoStack.addLast(snapshot)
+        while (undoStack.size > maxHistory) undoStack.pollFirst()
+        redoStack.clear()
+        onHistoryChanged?.invoke()
+    }
+
+    private fun captureSnapshot(): ByteArray? {
+        val bmp = externalMaskBitmap ?: return null
+        return try {
+            java.io.ByteArrayOutputStream().use { out ->
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                out.toByteArray()
+            }
+        } catch (e: Exception) {
+            Log.w("MaskView", "Could not snapshot mask", e)
+            null
+        }
+    }
+
+    private fun restoreSnapshot(snapshot: ByteArray): Boolean {
+        val bmp = externalMaskBitmap ?: return false
+        val decoded = BitmapFactory.decodeByteArray(snapshot, 0, snapshot.size) ?: return false
+        return try {
+            val canvas = Canvas(bmp)
+            val paint = Paint().apply {
+                xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
+                isFilterBitmap = true
+            }
+            canvas.drawBitmap(
+                decoded, null,
+                Rect(0, 0, bmp.width, bmp.height), paint
+            )
+            paint.xfermode = null
+            paint.reset()
+            true
+        } catch (e: Exception) {
+            Log.w("MaskView", "Could not restore mask snapshot", e)
+            false
+        } finally {
+            decoded.recycle()
+        }
+    }
+
+    private fun resetHistory() {
+        undoStack.clear()
+        redoStack.clear()
+        onHistoryChanged?.invoke()
+    }
     
     // Calculated display bounds - where the bitmap is actually drawn in the view
     private var displayRect = RectF()
@@ -63,14 +157,6 @@ class MaskView @JvmOverloads constructor(
         this.currentZoom = zoom
     }
     
-    /**
-     * Set the current pan offset from the container
-     */
-    fun setTranslation(translationX: Float, translationY: Float) {
-        this.currentTranslationX = translationX
-        this.currentTranslationY = translationY
-    }
-
     fun setMode(mode: MaskMode) {
         this.currentMode = mode
         lastX = -1f
@@ -96,16 +182,19 @@ class MaskView @JvmOverloads constructor(
     }
     
     fun setExternalMaskBitmap(bitmap: Bitmap?) {
+        val changed = bitmap !== externalMaskBitmap
         externalMaskBitmap = bitmap
         // Invalidate cache when bitmap changes
         cachedDisplayBitmap?.recycle()
         cachedDisplayBitmap = null
+        if (changed) resetHistory()
         invalidate()
     }
     
     fun getExternalMaskBitmap(): Bitmap? = externalMaskBitmap
 
     fun clearMask() {
+        pushUndoSnapshot()
         externalMaskBitmap?.eraseColor(Color.BLACK)
         cachedDisplayBitmap?.recycle()
         cachedDisplayBitmap = null
@@ -130,6 +219,7 @@ class MaskView @JvmOverloads constructor(
             externalMaskBitmap = Bitmap.createBitmap(mat.cols(), mat.rows(), Bitmap.Config.ARGB_8888)
         }
         org.opencv.android.Utils.matToBitmap(mat, externalMaskBitmap)
+        resetHistory()
         invalidate()
     }
 
@@ -251,6 +341,10 @@ class MaskView @JvmOverloads constructor(
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                // One snapshot per stroke, taken before the first pixel changes.
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                    pushUndoSnapshot()
+                }
                 lastX = bx
                 lastY = by
                 prevX = bx

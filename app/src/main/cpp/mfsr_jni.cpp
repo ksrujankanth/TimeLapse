@@ -163,7 +163,9 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_dan_timelapse_mfsr_MFSRNative_destroyEngine(
     JNIEnv* env, jobject, jlong engineAddr) {
 
-    if (checkDeadSystem(env)) return;
+    // Destroying an engine is safe even with a pending Java exception; bailing
+    // here would leak the native engine and its retained Mats.
+    if (env->ExceptionCheck()) env->ExceptionClear();
 
     auto* engine = reinterpret_cast<MFSREngineV2*>(engineAddr);
     if (engine) {

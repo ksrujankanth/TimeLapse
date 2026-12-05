@@ -35,5 +35,13 @@ data class SessionState(
     val trimEndFrameIndex: Float = 0f,    // For image sequence frame indices
     val outputFps: Int = 30,
     val fileQuality: Int = 50,
-    val fullResExport: Boolean = false
+    val fullResExport: Boolean = false,
+    val blendBias: Int = 50,
+    // Stabilization settings. Additive with defaults so a session written by an
+    // older build still decodes (the JSON is read leniently); losing them made a
+    // user who tuned smoothing to 150 find it back at 60 after every restart.
+    val isStabilized: Boolean = false,
+    val alignToFirstFrame: Boolean = false,
+    val stabilizationSmoothing: Int = 60,
+    val stabilizationZoom: Float = 1.05f
 )

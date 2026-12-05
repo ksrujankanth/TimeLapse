@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Log
+import com.dan.timelapse.raw.RawDecoder
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileNotFoundException
@@ -29,16 +30,31 @@ class SharedMediaMaterializer(private val context: Context) {
         private const val SHARE_DIR_PREFIX = "share_"
     }
 
-    /** Fresh cache directory for one share; payloads from older shares are deleted. */
+    /**
+     * Fresh cache directory for one share.
+     *
+     * Payloads from an older share are NOT deleted here. They may still be decoded by
+     * the previous input while this share loads (and this load can itself fail, which
+     * used to leave the app with neither session). The caller purges them only after
+     * the new input is live — see [purgeOtherSessions].
+     */
     fun newSessionDir(): File {
         val cache = context.cacheDir
-        cache.listFiles { f -> f.isDirectory && f.name.startsWith(SHARE_DIR_PREFIX) }
-            ?.forEach { runCatching { it.deleteRecursively() } }
         val dir = File(cache, "$SHARE_DIR_PREFIX${System.currentTimeMillis()}")
         if (!dir.isDirectory && !dir.mkdirs()) {
             throw IOException("Cannot create share cache dir: ${dir.absolutePath}")
         }
         return dir
+    }
+
+    /** Delete every share cache directory except [keep]. Call AFTER a successful load. */
+    fun purgeOtherSessions(keep: File) {
+        context.cacheDir.listFiles { f -> f.isDirectory && f.name.startsWith(SHARE_DIR_PREFIX) }
+            ?.forEach { old ->
+                if (old.absolutePath != keep.absolutePath) {
+                    runCatching { old.deleteRecursively() }
+                }
+            }
     }
 
     /**
@@ -48,27 +64,58 @@ class SharedMediaMaterializer(private val context: Context) {
      */
     fun materializeImage(uri: Uri, dir: File, index: Int): UriFile {
         val declaredMime = resolveMime(uri, "image/jpeg")
+        // content:// providers usually answer DISPLAY_NAME; a file:// share often
+        // does not, and its last path segment is the real filename (keep .dng).
+        val originalName = queryDisplayName(uri)
+            ?: if (uri.scheme == "file") uri.lastPathSegment else null
+        val originalExt = originalName?.substringAfterLast('.', "")?.lowercase()
+        val rawHint = originalExt?.takeIf { RawDecoder.isRawName("frame.$it") }
+        val extension = rawHint
+            ?: ShareIntentRules.extensionFor(declaredMime).takeIf { it != "bin" }
+            ?: originalExt?.takeIf { it.isNotBlank() }
+            ?: "jpg"
         val base = "img_%03d".format(index)
-        var out = File(dir, "$base.${ShareIntentRules.extensionFor(declaredMime)}")
+        var out = File(dir, "$base.$extension")
         copy(uri, out)
 
-        // The declared type can be generic (image/*, application/octet-stream), but
-        // ImagesFramesInput picks its 16-bit decoder from the FILE EXTENSION, so a shared
-        // PNG/TIFF would otherwise lose its 16-bit route. Rename according to the bytes.
+        // The declared type can be generic (image/*, application/octet-stream), and
+        // providers frequently mislabel TIFF-based RAW files as image/tiff. Sniff
+        // the bytes and prefer the RAW extension whenever the header says so.
         val detected = detectFile(out)
-        if (detected != null && detected.extension != out.extension) {
-            val renamed = File(dir, "$base.${detected.extension}")
-            if (out.renameTo(renamed)) out = renamed
+        if (detected != null && detected.extension != extension) {
+            val keepRaw = RawDecoder.isRawName("frame.$extension") &&
+                detected.extension == "tif"
+            val adoptRaw = RawDecoder.isRawName("frame.${detected.extension}")
+            if (!keepRaw && (adoptRaw || !RawDecoder.isRawName("frame.$extension"))) {
+                val renamed = File(dir, "$base.${detected.extension}")
+                if (out.renameTo(renamed)) {
+                    out = renamed
+                }
+            }
         }
-        val mime = when (detected?.extension) {
-            "png" -> "image/png"
-            "tif" -> "image/tiff"
-            "jpg" -> "image/jpeg"
-            "heic" -> "image/heic"
+        val mime = when {
+            RawDecoder.isRawName(out.name) -> rawMimeType(out.extension)
+            detected?.extension == "png" -> "image/png"
+            detected?.extension == "tif" -> "image/tiff"
+            detected?.extension == "jpg" -> "image/jpeg"
+            detected?.extension == "heic" -> "image/heic"
             else -> declaredMime
         }
         Log.i(TAG, "Shared image $uri -> ${out.name} (${out.length()} bytes, $mime)")
         return UriFile(context, Uri.fromFile(out), out.name, mime, base)
+    }
+
+    private fun rawMimeType(extension: String): String = when (extension.lowercase()) {
+        "dng" -> "image/x-adobe-dng"
+        "cr2" -> "image/x-canon-cr2"
+        "cr3" -> "image/x-canon-cr3"
+        "nef", "nrw" -> "image/x-nikon-nef"
+        "arw", "sr2", "srf" -> "image/x-sony-arw"
+        "orf" -> "image/x-olympus-orf"
+        "rw2" -> "image/x-panasonic-rw2"
+        "raf" -> "image/x-fuji-raf"
+        "pef", "ptx" -> "image/x-pentax-pef"
+        else -> "image/x-raw"
     }
 
     /**
@@ -121,7 +168,8 @@ class SharedMediaMaterializer(private val context: Context) {
     private fun sniffExtension(file: File): String? = detectFile(file)?.extension
 
     private fun detectFile(file: File): MediaSniffer.Detection? {
-        val magic = ByteArray(16)
+        // 64 KB is enough to reach the DNGVersion tag / maker strings in a TIFF IFD.
+        val magic = ByteArray(64 * 1024)
         val read = try {
             FileInputStream(file).use { it.read(magic) }
         } catch (e: Exception) {

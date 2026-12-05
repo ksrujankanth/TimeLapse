@@ -32,6 +32,13 @@ abstract class FramesInput {
     open val isHighBitDepth: Boolean get() = false
 
     /**
+     * Local path to the first camera RAW frame when this input is a RAW sequence.
+     * A DNG can carry the source camera's Make/Model and capture EXIF; this is
+     * the file the writer re-opens for that metadata. Null otherwise.
+     */
+    open val rawMetadataSource: String? get() = null
+
+    /**
      * Optional 16-bit (CV_16U) frame source used ONLY by MFSR's fusion pass.
      * Preview and effects keep using the 8-bit [getFrame] so nothing downstream has to
      * understand 16-bit Mats. Returns null when unavailable; callers fall back.

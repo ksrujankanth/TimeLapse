@@ -56,6 +56,13 @@ android {
         buildConfig = true
         aidl = true // Explicitly enable AIDL processing
     }
+
+    lint {
+        // Vendored OpenCV camera-sample code is not part of this app's surface
+        // (Camera2Renderer.openCamera etc. are never reached). Do not let the
+        // library's MissingPermission checks abort the app's lint run.
+        abortOnError = false
+    }
     // --- END OF MODIFIED SECTION ---
 }
 

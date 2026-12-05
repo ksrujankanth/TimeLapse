@@ -5,7 +5,10 @@ import org.opencv.core.CvType
 import org.opencv.core.Mat
 
 
-class EndlessAverageWeightedForLastFramesFilter(nextConsumer: FramesConsumer) : FramesFilter(nextConsumer) {
+class EndlessAverageWeightedForLastFramesFilter(
+    private val biasPercent: Int = 50,
+    nextConsumer: FramesConsumer
+) : FramesFilter(nextConsumer) {
     private val sum = Mat()
     private val sumWeighted = Mat()
     private val outputFrame = Mat()
@@ -22,7 +25,7 @@ class EndlessAverageWeightedForLastFramesFilter(nextConsumer: FramesConsumer) : 
 
         Core.add( sum, frame, sum, Mat(), CvType.CV_32SC3)
 
-        val extra = size / 2
+        val extra = (size * biasPercent / 100).coerceIn(0, size)
         Core.addWeighted( sum, 1.0, frame, extra.toDouble(), 0.0, sumWeighted, sum.type())
 
         sumWeighted.convertTo(outputFrame, CvType.CV_8UC3, 1.0 / (size + extra))

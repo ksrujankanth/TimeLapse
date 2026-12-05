@@ -1,11 +1,10 @@
 package com.dan.timelapse.screens
 
 import android.graphics.*
-import android.os.Build
 import android.os.Bundle
 import android.util.DisplayMetrics
 import android.view.*
-import android.widget.PopupMenu
+import android.annotation.SuppressLint
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.activityViewModels
 import com.dan.timelapse.MainActivity
@@ -86,8 +85,9 @@ class MaskEditFragment : Fragment() {
             }
         }
 
+        binding.modeGroup.clipToOutline = true
         setupModeButtons()
-        setupMoreMenu(activity)
+        setupMoreSheet(activity)
 
         // Start video playback
         if (isAutoPlayEnabled) {
@@ -137,44 +137,39 @@ class MaskEditFragment : Fragment() {
     }
 
     private fun setupModeButtons() {
-        // Default to Draw mode
+        // One owner: the toggle group reports the selection, setActiveMode applies
+        // the canvas behaviour. The old code painted backgrounds directly on the
+        // buttons, which replaced their ripple/shape with a flat rectangle.
+        binding.modeGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            when (checkedId) {
+                R.id.btnModeZoom -> setActiveMode(Mode.ZOOM)
+                R.id.btnModeDraw -> setActiveMode(Mode.DRAW)
+                R.id.btnModeErase -> setActiveMode(Mode.ERASE)
+            }
+        }
         setActiveMode(Mode.DRAW)
-
-        // Zoom button - enables pinch/pan on video container
-        binding.btnModeZoom.setOnClickListener {
-            setActiveMode(Mode.ZOOM)
-        }
-
-        // Draw button - click to activate draw mode
-        binding.btnModeDraw.setOnClickListener {
-            setActiveMode(Mode.DRAW)
-        }
-
-        // Erase button - click to activate erase mode
-        binding.btnModeErase.setOnClickListener {
-            setActiveMode(Mode.ERASE)
-        }
 
         // Top floating navigation handlers
         binding.btnMaskClose.setOnClickListener {
             (requireActivity() as? com.dan.timelapse.MainActivity)?.closeMaskEditorToTransform()
         }
 
-binding.btnMaskDone.setOnClickListener {
-            // FIX: Convert the drawn mask Bitmap back to a binary Mat and save it
+        binding.btnMaskDone.setOnClickListener {
+            // Convert the drawn mask Bitmap back to a binary Mat and save it
             maskBitmap?.let { bmp ->
                 val maskMat = Mat()
                 org.opencv.android.Utils.bitmapToMat(bmp, maskMat)
-                
+
                 // Convert ARGB to grayscale for OpenCV tracking
                 org.opencv.imgproc.Imgproc.cvtColor(maskMat, maskMat, org.opencv.imgproc.Imgproc.COLOR_RGBA2GRAY)
-                
+
                 // Threshold to ensure it's strictly binary (0 or 255)
                 org.opencv.imgproc.Imgproc.threshold(maskMat, maskMat, 10.0, 255.0, org.opencv.imgproc.Imgproc.THRESH_BINARY)
-                
+
                 model.setFirstFrameMask(maskMat)
             }
-            
+
             (requireActivity() as? com.dan.timelapse.MainActivity)?.closeMaskEditorToTransform()
         }
     }
@@ -183,31 +178,30 @@ binding.btnMaskDone.setOnClickListener {
 
     private fun setActiveMode(mode: Mode) {
         currentMode = mode
-        
-        // Reset all buttons
-        binding.btnModeZoom.setBackgroundColor(Color.TRANSPARENT)
-        binding.btnModeDraw.setBackgroundColor(Color.TRANSPARENT)
-        binding.btnModeErase.setBackgroundColor(Color.TRANSPARENT)
 
-        val activeColor = resources.getColor(R.color.colorPrimary, null)
+        val target = when (mode) {
+            Mode.ZOOM -> R.id.btnModeZoom
+            Mode.DRAW -> R.id.btnModeDraw
+            Mode.ERASE -> R.id.btnModeErase
+        }
+        if (binding.modeGroup.checkedButtonId != target) {
+            binding.modeGroup.check(target)
+        }
 
         when (mode) {
             Mode.ZOOM -> {
-                binding.btnModeZoom.setBackgroundColor(activeColor)
                 // Enable zoom on video container
                 videoContainer.isZoomEnabled = true
                 // Set mask view to zoom mode (will pass touches through)
                 maskView.setMode(MaskMode.ZOOM)
             }
             Mode.DRAW -> {
-                binding.btnModeDraw.setBackgroundColor(activeColor)
                 // Disable zoom
                 videoContainer.isZoomEnabled = false
                 // Set mask view to draw mode
                 maskView.setMode(MaskMode.DRAW)
             }
             Mode.ERASE -> {
-                binding.btnModeErase.setBackgroundColor(activeColor)
                 // Disable zoom
                 videoContainer.isZoomEnabled = false
                 // Set mask view to erase mode
@@ -228,106 +222,88 @@ binding.btnMaskDone.setOnClickListener {
         }
     }
 
-    private fun setupMoreMenu(activity: MainActivity) {
-        binding.btnMore.setOnClickListener { view ->
-            val popup = PopupMenu(requireContext(), view, Gravity.TOP)
-            popup.menuInflater.inflate(R.menu.menu_mask_more, popup.menu)
-            
-            // Set initial toggle states
-            popup.menu.findItem(R.id.menu_auto_play)?.isChecked = isAutoPlayEnabled
-            popup.menu.findItem(R.id.menu_auto_stabilize)?.isChecked =
-                model.autoStabilizeWithMask.value ?: true
+    /** All mask settings in one bottom sheet: switches, radios and actions. */
+    @SuppressLint("InflateParams")
+    private fun setupMoreSheet(activity: MainActivity) {
+        binding.btnMore.setOnClickListener {
+            val sheet = com.google.android.material.bottomsheet.BottomSheetDialog(requireContext())
+            val sheetView = layoutInflater.inflate(R.layout.dialog_mask_more, null)
+            sheet.setContentView(sheetView)
 
-            val alignToFirst = model.alignToFirstFrame.value ?: true
-            popup.menu.findItem(R.id.menu_mode_lock)?.isChecked = alignToFirst
-            popup.menu.findItem(R.id.menu_mode_smooth)?.isChecked = !alignToFirst
+            val autoPlay = sheetView.findViewById<com.google.android.material.materialswitch.MaterialSwitch>(
+                R.id.switchMaskAutoPlay
+            )
+            autoPlay.isChecked = isAutoPlayEnabled
+            autoPlay.setOnCheckedChangeListener { _, checked ->
+                isAutoPlayEnabled = checked
+                if (checked) activity.startPreviewLoop(Int.MAX_VALUE) else activity.stopPreviewLoop()
+            }
 
+            val modeGroup = sheetView.findViewById<android.widget.RadioGroup>(R.id.maskModeGroup)
+            val smoothGroup = sheetView.findViewById<android.widget.RadioGroup>(R.id.maskSmoothGroup)
+            val cropGroup = sheetView.findViewById<android.widget.RadioGroup>(R.id.maskCropGroup)
+
+            modeGroup.check(
+                if (model.alignToFirstFrame.value == true) R.id.maskModeLock else R.id.maskModeSmooth
+            )
             val smoothing = model.stabilizationSmoothing.value ?: 60
-            popup.menu.findItem(R.id.menu_smooth_light)?.isChecked = smoothing <= 35
-            popup.menu.findItem(R.id.menu_smooth_medium)?.isChecked = smoothing in 36..90
-            popup.menu.findItem(R.id.menu_smooth_strong)?.isChecked = smoothing > 90
-
-            val cropPercent = (((model.stabilizationZoom.value ?: 1.05f) - 1.0f) * 100).toInt()
-            popup.menu.findItem(R.id.menu_crop_none)?.isChecked = cropPercent < 1
-            popup.menu.findItem(R.id.menu_crop_5)?.isChecked = cropPercent in 1..7
-            popup.menu.findItem(R.id.menu_crop_10)?.isChecked = cropPercent >= 8
-
-            popup.setOnMenuItemClickListener { item ->
-                when (item.itemId) {
-                    R.id.menu_auto_play -> {
-                        item.isChecked = !item.isChecked
-                        isAutoPlayEnabled = item.isChecked
-                        if (isAutoPlayEnabled) {
-                            activity.startPreviewLoop(Int.MAX_VALUE)
-                        } else {
-                            activity.stopPreviewLoop()
-                        }
-                        true
-                    }
-                    R.id.menu_auto_stabilize -> {
-                        item.isChecked = !item.isChecked
-                        model.autoStabilizeWithMask.value = item.isChecked
-                        true
-                    }
-                    R.id.menu_mode_lock -> {
-                        model.setAlignToFirstFrame(true)
-                        true
-                    }
-                    R.id.menu_mode_smooth -> {
-                        model.setAlignToFirstFrame(false)
-                        true
-                    }
-                    R.id.menu_smooth_light -> {
-                        model.setStabilizationSmoothing(30)
-                        true
-                    }
-                    R.id.menu_smooth_medium -> {
-                        model.setStabilizationSmoothing(60)
-                        true
-                    }
-                    R.id.menu_smooth_strong -> {
-                        model.setStabilizationSmoothing(120)
-                        true
-                    }
-                    R.id.menu_crop_none -> {
-                        model.setStabilizationCropPercent(0)
-                        true
-                    }
-                    R.id.menu_crop_5 -> {
-                        model.setStabilizationCropPercent(5)
-                        true
-                    }
-                    R.id.menu_crop_10 -> {
-                        model.setStabilizationCropPercent(10)
-                        true
-                    }
-                    R.id.menu_erase_mask -> {
-                        setMask(0)
-                        // No toast - visual canvas change is confirmation
-                        true
-                    }
-                    R.id.menu_fill_mask -> {
-                        setMask(255)
-                        // No toast - visual canvas change is confirmation
-                        true
-                    }
-                    R.id.menu_invert_mask -> {
-                        invertMask()
-                        // No toast - visual canvas change is confirmation
-                        true
-                    }
-                    R.id.menu_save_mask -> {
-                        saveMaskAndClose(activity)
-                        true
-                    }
-                    else -> false
+            smoothGroup.check(
+                when {
+                    smoothing <= 35 -> R.id.maskSmoothLight
+                    smoothing <= 90 -> R.id.maskSmoothMedium
+                    else -> R.id.maskSmoothStrong
                 }
+            )
+            val cropPercent = (((model.stabilizationZoom.value ?: 1.05f) - 1f) * 100).toInt()
+            cropGroup.check(
+                when {
+                    cropPercent < 1 -> R.id.maskCropNone
+                    cropPercent <= 7 -> R.id.maskCropFive
+                    else -> R.id.maskCropTen
+                }
+            )
+
+            // Listeners after the initial checks so opening the sheet never changes settings.
+            modeGroup.setOnCheckedChangeListener { _, id ->
+                model.setAlignToFirstFrame(id == R.id.maskModeLock)
             }
-            
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                popup.setForceShowIcon(true)
+            smoothGroup.setOnCheckedChangeListener { _, id ->
+                model.setStabilizationSmoothing(
+                    when (id) {
+                        R.id.maskSmoothLight -> 30
+                        R.id.maskSmoothMedium -> 60
+                        else -> 120
+                    }
+                )
             }
-            popup.show()
+            cropGroup.setOnCheckedChangeListener { _, id ->
+                model.setStabilizationCropPercent(
+                    when (id) {
+                        R.id.maskCropNone -> 0
+                        R.id.maskCropFive -> 5
+                        else -> 10
+                    }
+                )
+            }
+
+            sheetView.findViewById<com.google.android.material.button.MaterialButton>(R.id.maskUndo).apply {
+                isEnabled = maskView.canUndo()
+                setOnClickListener { maskView.undo(); sheet.dismiss() }
+            }
+            sheetView.findViewById<com.google.android.material.button.MaterialButton>(R.id.maskRedo).apply {
+                isEnabled = maskView.canRedo()
+                setOnClickListener { maskView.redo(); sheet.dismiss() }
+            }
+            sheetView.findViewById<com.google.android.material.button.MaterialButton>(R.id.maskEraseAll)
+                .setOnClickListener { maskView.beginEdit(); setMask(0); sheet.dismiss() }
+            sheetView.findViewById<com.google.android.material.button.MaterialButton>(R.id.maskFillAll)
+                .setOnClickListener { maskView.beginEdit(); setMask(255); sheet.dismiss() }
+            sheetView.findViewById<com.google.android.material.button.MaterialButton>(R.id.maskInvert)
+                .setOnClickListener { maskView.beginEdit(); invertMask(); sheet.dismiss() }
+            sheetView.findViewById<com.google.android.material.button.MaterialButton>(R.id.maskSheetDone)
+                .setOnClickListener { sheet.dismiss() }
+
+            sheet.show()
         }
     }
 

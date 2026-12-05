@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <!-- Opaque enough that the video underneath cannot vary the panel's brightness
+         across its own height (a 90 % scrim showed a hard seam under the title bar). -->
+    <solid android:color="#F51D262E" />
+    <corners android:radius="24dp" />
+</shape>

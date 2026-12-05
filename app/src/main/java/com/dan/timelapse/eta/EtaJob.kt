@@ -265,7 +265,15 @@ class EtaJob internal constructor(
         closeCurrentPhase()
     }
 
-    /** Smoothed remaining milliseconds. Always >= 0. */
+    /**
+     * Smoothed remaining milliseconds. Always >= 0.
+     *
+     * `@Synchronized`: the dialogs ask for this from the main thread while the render
+     * thread keeps updating the current phase. The smoothing state (`displayMs`,
+     * `lastSmoothMs`) is mutable, so two unsynchronised callers could interleave and
+     * corrupt the displayed estimate.
+     */
+    @Synchronized
     fun remainingMs(): Long {
         if (finished) return 0L
         val raw = rawRemainingMs()
@@ -315,7 +323,7 @@ class EtaJob internal constructor(
 
     /**
      * One-line post-mortem for logcat, e.g.
-     * `predicted=12.3s actual=15.1s error=+22.8% speed=1.12 samples=3`.
+     * `predicted=12.3s actual=15.1s error=-18.5% speed=1.23 samples=3`.
      * This is the evidence trail used to tune the priors and to prove learning.
      */
     fun summaryLine(): String {
@@ -332,23 +340,29 @@ class EtaJob internal constructor(
     /** Complete the job. Only a successful job trains the model. */
     fun finish(success: Boolean = true) {
         if (finished) return
+        if (!success) {
+            // finish(false) is abandon(): closeCurrentPhase() records the in-flight
+            // phase's units/duration into the learned model, which would train on a
+            // cancelled or failed job. The API is kept for call sites that pass a
+            // boolean; the behaviour is now identical to abandon().
+            finished = true
+            return
+        }
         closeCurrentPhase()
         finished = true
-        if (success) {
-            // Everything the phases did not account for: writer/encoder setup, the
-            // first-frame cost, and the gaps between phases. Without this a 300-frame
-            // render measured 29.8 s while its phases summed to ~14 s, so the next
-            // prediction was 24% short.
-            val total = elapsedMs().toDouble()
-            val overhead = total - recordedPhaseMs
-            if (recordedPhaseCount > 0 && overhead > 100.0) {
-                model.recordPhase(
-                    EtaPhase.OVERHEAD, spec.signature, 1.0, overhead, sampleWeight
-                )
-            }
-            model.recordJobCompleted()
-            onCompleted?.invoke()
+        // Everything the phases did not account for: writer/encoder setup, the
+        // first-frame cost, and the gaps between phases. Without this a 300-frame
+        // render measured 29.8 s while its phases summed to ~14 s, so the next
+        // prediction was 24% short.
+        val total = elapsedMs().toDouble()
+        val overhead = total - recordedPhaseMs
+        if (recordedPhaseCount > 0 && overhead > 100.0) {
+            model.recordPhase(
+                EtaPhase.OVERHEAD, spec.signature, 1.0, overhead, sampleWeight
+            )
         }
+        model.recordJobCompleted()
+        onCompleted?.invoke()
     }
 
     /** Abandon without recording anything (cancel, failure, OOM). */
@@ -374,6 +388,29 @@ class EtaJob internal constructor(
 
     private fun planUnitsOf(phase: EtaPhase): Double =
         plans.firstOrNull { it.phase == phase }?.units ?: 0.0
+
+    /**
+     * Shrink the current phase's denominator to the share of it that actually ran.
+     *
+     * Only for a load dismissed after a cancel at >=80%: finishing with the FULL
+     * unit count records `duration / plannedUnits`, but the tail was never paid
+     * for, so the learned rate looks slow forever. Shrinking first makes the
+     * recorded sample `duration / observedUnits`, which is the honest rate.
+     *
+     * Not a general-purpose API: [beginPhase] deliberately only ever WIDENS a
+     * phase, because callers refine estimates upwards. This is the one path that
+     * is allowed to shrink, and the job must be cancelled/finished right after.
+     */
+    fun shrinkCurrentPhaseTo(fraction: Double) {
+        if (finished) return
+        val phase = currentPhase ?: return
+        val safeFraction = if (fraction.isFinite()) fraction.coerceIn(0.0, 1.0) else 0.0
+        val scaled = (currentUnits * safeFraction).coerceAtLeast(0.0)
+        if (scaled <= 0.0) return
+        currentUnits = scaled
+        updatePlanUnits(phase, scaled)
+        recomputePrediction()
+    }
 
     private fun updatePlanUnits(phase: EtaPhase, units: Double) {
         val index = plans.indexOfFirst { it.phase == phase }

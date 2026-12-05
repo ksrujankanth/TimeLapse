@@ -26,6 +26,19 @@ class EtaStore(context: Context) : EtaPersistence {
         encodeDefaults = true
     }
 
+    /**
+     * Serialises model writes off the caller's thread.
+     *
+     * `commit()` is still used (not `apply()`), but it must not run on Main: the
+     * loading-job path finishes a job in `dismissLoadingDialog`, and a synchronous
+     * disk write there janks the dialog dismissal. A single daemon thread keeps the
+     * writes ordered and out of the render/UI threads.
+     */
+    private val saveExecutor: java.util.concurrent.ExecutorService =
+        java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "eta-store-save").apply { isDaemon = true }
+        }
+
     override fun load(): EtaSnapshot? {
         val raw = prefs.getString(KEY_MODEL, null) ?: return null
         return try {
@@ -38,10 +51,16 @@ class EtaStore(context: Context) : EtaPersistence {
 
     override fun save(snapshot: EtaSnapshot) {
         val raw = json.encodeToString(EtaSnapshot.serializer(), snapshot)
-        // commit() rather than apply(): the job that just finished is exactly the
-        // data we cannot afford to lose if the process is killed next (the user
-        // often closes the app right after a long render).
-        prefs.edit().putString(KEY_MODEL, raw).commit()
+        // Encode on the caller (cheap, snapshot is consistent) and persist on the
+        // single background thread. commit() rather than apply() so a failure is
+        // visible, but never on Main.
+        saveExecutor.execute {
+            try {
+                prefs.edit().putString(KEY_MODEL, raw).commit()
+            } catch (e: Exception) {
+                Log.w(TAG, "Eta model could not be persisted", e)
+            }
+        }
     }
 }
 

@@ -80,6 +80,9 @@ class ZoomableFrameLayout @JvmOverloads constructor(
     private var _scale = 1f
     private var _offsetX = 0f
     private var _offsetY = 0f
+
+    /** Current user scale (1 = fit). Read-only view for gesture routers. */
+    val scale: Float get() = _scale
     private var currentPointerCount = 0
     private var zoomAnimator: ValueAnimator? = null
 
@@ -238,7 +241,7 @@ class ZoomableFrameLayout @JvmOverloads constructor(
             // every callback accelerated the pan far past the finger and reversed it.
             // GestureDetector also reports the values as "previous minus current", hence the
             // negation.
-            if (!scaleDetector.isInProgress) {
+            if (isZoomGestureEnabled && !scaleDetector.isInProgress) {
                 _offsetX = ZoomMath.panOffset(_offsetX, -distanceX)
                 _offsetY = ZoomMath.panOffset(_offsetY, -distanceY)
                 constrainBounds()
@@ -290,7 +293,10 @@ class ZoomableFrameLayout @JvmOverloads constructor(
             child.contentBoundsInContainer(contentRect)
             if (contentRect.width() > 0f && contentRect.height() > 0f) return contentRect
         }
-        contentRect.set(0f, 0f, width.toFloat(), height.toFloat())
+        // Use the padding box, matching every provider-backed path. The raw View box
+        // includes the status-bar inset, which let the empty state be pushed down and
+        // stay there at scale 1 (no snap-back once the media is gone).
+        contentRect.set(viewportLeft, viewportTop, viewportRight, viewportBottom)
         return contentRect
     }
 

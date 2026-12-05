@@ -11,6 +11,17 @@ package com.dan.timelapse.eta
 object EtaSpecs {
 
     /**
+     * The single rule for "will this render actually run an audio mux?".
+     *
+     * MUX used to be planned and begun unconditionally, which trained the mux
+     * rate from image-sequence renders and from audio-off renders that never
+     * muxed anything. Both call sites (VideoProcessor's plan and MainActivity's
+     * measurement) must use this predicate.
+     */
+    fun shouldPlanMux(preserveAudio: Boolean, sourceIsVideo: Boolean): Boolean =
+        preserveAudio && sourceIsVideo
+
+    /**
      * Video render, including the post-loop work that the progress bar never
      * shows: timestamp retime, audio mux and the gallery write.
      *

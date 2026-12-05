@@ -2,18 +2,18 @@
 <menu xmlns:android="http://schemas.android.com/apk/res/android">
     <item
         android:id="@+id/nav_source"
-        android:icon="@drawable/ic_folder"
-        android:title="Media" />
+        android:icon="@drawable/ic_nav_media"
+        android:title="@string/nav_media" />
     <item
         android:id="@+id/nav_transform"
-        android:icon="@drawable/ic_edit"
-        android:title="Adjust" />
+        android:icon="@drawable/ic_nav_prep"
+        android:title="@string/nav_adjust" />
     <item
         android:id="@+id/nav_studio"
-        android:icon="@drawable/ic_movie"
-        android:title="Effects" />
+        android:icon="@drawable/ic_nav_studio"
+        android:title="@string/nav_effects" />
     <item
         android:id="@+id/nav_finish"
-        android:icon="@drawable/ic_check"
-        android:title="Save" />
+        android:icon="@drawable/ic_nav_finish"
+        android:title="@string/nav_save" />
 </menu>

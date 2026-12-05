@@ -129,13 +129,14 @@ class VideoEncoder private constructor(
 
 encoder.setCallback(object : MediaCodec.Callback() {
     override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
-        try { ve.onOutputBuffer(codec, index, info) } catch (e: Exception) { Log.e(TAG, "onOutputBufferAvailable failed", e) }
+        try { ve.onOutputBuffer(codec, index, info) } catch (e: Exception) { ve.recordFailure(e) }
     }
     override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
-        try { ve.onFormatChanged(format) } catch (e: Exception) { Log.e(TAG, "onOutputFormatChanged failed", e) }
+        try { ve.onFormatChanged(format) } catch (e: Exception) { ve.recordFailure(e) }
     }
     override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
         Log.e(TAG, "Encoder error", e)
+        ve.recordFailure(e)
     }
     override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {}
 })
@@ -154,26 +155,57 @@ encoder.setCallback(object : MediaCodec.Callback() {
     private var reusablePixelArray: IntArray? = null
     private val eosLatch = CountDownLatch(1)
 
-private fun onOutputBuffer(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
-    val encodedData = codec.getOutputBuffer(index) ?: run { Log.w(TAG, "getOutputBuffer returned null at index $index"); return }
-    if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
-        info.size = 0
+    /**
+     * First failure reported by the async codec callback. Once set, [write]
+     * refuses new frames instead of blocking forever in `lockCanvas()`, and
+     * [release] no longer waits for an EOS a dead codec will never send.
+     */
+    @Volatile
+    private var failure: Exception? = null
+
+    private fun recordFailure(e: Exception) {
+        if (failure == null) failure = e
+        // Unblock release() even when the codec died before signalling EOS.
+        eosLatch.countDown()
     }
-    if (info.size != 0) {
-        if (!isMuxerStarted) {
-            Log.w(TAG, "Output buffer before muxer started at frame $frameIndex, isMuxerStarted=$isMuxerStarted, videoTrackIndex=$videoTrackIndex")
-            codec.releaseOutputBuffer(index, false)
+
+private fun onOutputBuffer(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+    try {
+        val encodedData = codec.getOutputBuffer(index)
+        if (encodedData == null) {
+            Log.w(TAG, "getOutputBuffer returned null at index $index")
             return
         }
-        encodedData.position(info.offset)
-        encodedData.limit(info.offset + info.size)
-        Log.d(TAG, "Writing sample data: trackIndex=$videoTrackIndex, size=${info.size}, flags=${info.flags}")
-        muxer.writeSampleData(videoTrackIndex, encodedData, info)
-    }
-    codec.releaseOutputBuffer(index, false)
-    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-        Log.d(TAG, "End of Stream reached in encoder output")
-        eosLatch.countDown()
+        if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+            info.size = 0
+        }
+        if (info.size != 0) {
+            if (!isMuxerStarted) {
+                Log.w(TAG, "Output buffer before muxer started at frame $frameIndex, isMuxerStarted=$isMuxerStarted, videoTrackIndex=$videoTrackIndex")
+                return
+            }
+            encodedData.position(info.offset)
+            encodedData.limit(info.offset + info.size)
+            Log.d(TAG, "Writing sample data: trackIndex=$videoTrackIndex, size=${info.size}, flags=${info.flags}")
+            muxer.writeSampleData(videoTrackIndex, encodedData, info)
+        }
+    } catch (e: Exception) {
+        Log.e(TAG, "onOutputBuffer failed", e)
+        recordFailure(e)
+    } finally {
+        // The buffer MUST go back even when writeSampleData throws. A leaked
+        // output buffer stalls the codec after a handful of failures, and the
+        // next lockCanvas() in write() then blocks forever — cancel cannot
+        // unstick it and FORCE CLOSE is the only exit.
+        try {
+            codec.releaseOutputBuffer(index, false)
+        } catch (e: Exception) {
+            Log.w(TAG, "releaseOutputBuffer failed at index $index", e)
+        }
+        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+            Log.d(TAG, "End of Stream reached in encoder output")
+            eosLatch.countDown()
+        }
     }
 }
 
@@ -189,10 +221,12 @@ private fun onFormatChanged(format: MediaFormat) {
     Log.d(TAG, "Muxer started with track index: $videoTrackIndex")
 }
 
-    fun write(frame: Mat) {
+    /** @return true when the frame actually reached the encoder surface. */
+    fun write(frame: Mat): Boolean {
+        if (failure != null) return false
         try {
             if (frame.empty() || frame.cols() <= 0 || frame.rows() <= 0) {
-                return
+                return false
             }
 
             val channels = frame.channels()
@@ -274,25 +308,50 @@ private fun onFormatChanged(format: MediaFormat) {
                 canvas.drawBitmap(bitmap, null, bitmapRect, null)
                 surface.unlockCanvasAndPost(canvas)
                 frameIndex++
+                return true
             }
 
         } catch (e: Exception) {
             Log.e(TAG, "Encode error: ${e.message}")
+            recordFailure(e)
         }
+        return false
     }
 
     fun release() {
         Log.d(TAG, "Releasing VideoEncoder. Total frames: $frameIndex")
+        // Each step gets its own try: one throw from signalEndOfInputStream used to
+        // skip stop()/release()/surface.release() and leak the codec and its surface.
+        if (failure == null) {
+            try {
+                encoder.signalEndOfInputStream()
+            } catch (e: Exception) {
+                Log.w(TAG, "signalEndOfInputStream failed", e)
+                recordFailure(e)
+            }
+        }
         try {
-            encoder.signalEndOfInputStream()
             if (!eosLatch.await(5, TimeUnit.SECONDS)) {
                 Log.w(TAG, "EOS not received within 5s — forcing stop")
             }
+        } catch (e: InterruptedException) {
+            Log.w(TAG, "Interrupted while waiting for EOS", e)
+            Thread.currentThread().interrupt()
+        }
+        try {
             encoder.stop()
+        } catch (e: Exception) {
+            Log.w(TAG, "encoder.stop() failed", e)
+        }
+        try {
             encoder.release()
+        } catch (e: Exception) {
+            Log.w(TAG, "encoder.release() failed", e)
+        }
+        try {
             surface.release()
         } catch (e: Exception) {
-            Log.e(TAG, "Error releasing encoder", e)
+            Log.w(TAG, "surface.release() failed", e)
         }
 
         try {

@@ -8,7 +8,6 @@ import android.net.Uri
 import android.os.Environment
 import android.os.Looper
 import android.provider.MediaStore
-import androidx.documentfile.provider.DocumentFile
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.LiveData
@@ -21,7 +20,11 @@ import com.dan.timelapse.data.SessionState
 import com.dan.timelapse.framesinput.FramesInput
 import com.dan.timelapse.framesinput.ImagesFramesInput
 import com.dan.timelapse.framesinput.VideoFramesInput
+import com.dan.timelapse.output.ImageFormatRules
+import com.dan.timelapse.output.ImageFormatConverter
+import com.dan.timelapse.output.ImageOutputFormat
 import com.dan.timelapse.utils.OutputParams
+import com.dan.timelapse.utils.RenderOverrides
 import com.dan.timelapse.utils.Settings
 import com.dan.timelapse.utils.InputSpeed
 import com.dan.timelapse.utils.HardwareUtils
@@ -110,6 +113,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * whatever the user has chosen since.
      */
     var shareIntentConsumed: Boolean = false
+
+    /**
+     * True while the loaded media came from a share intent. A share grants a ONE-SHOT
+     * read permission, so a share session must never be written into the saved session:
+     * the next launch would restore a dead URI and overwrite the user's real session.
+     * saveSession() is the single choke point; do not guard individual call sites.
+     */
+    var isSharedMediaSession: Boolean = false
 
     /**
      * Child URIs of a restored multi-select IMAGES session. Empty for folders and for
@@ -311,8 +322,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
     
     /**
-     * Called by VideoProcessor with the authoritative ETA calculated via EMA.
-     * This is the single source of truth for time remaining.
+     * Called by VideoProcessor with a display ETA. The learned estimator in
+     * com.dan.timelapse.eta is authoritative; the EMA value passed here is only
+     * the fallback used when starting a learned job fails.
      */
     fun updateEstimatedTimeRemaining(remainingMs: Long) {
         _estimatedTimeRemaining.postValue(com.dan.timelapse.eta.EtaFormat.format(remainingMs))
@@ -348,15 +360,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // frames, and it divided frames by milliseconds when applying the scan
     // correction. Do not reintroduce a second estimator: one model, one place.
 
-    fun loadMfsrEtaCache(context: Context) {
+    fun loadMfsrEtaCache() {
         Log.d("TimeLapse", "Legacy MFSR ETA cache ignored; using learned EtaEngine")
     }
 
-
-    fun getZoomAdjustedRadius(): Float {
-        val scale = _previewTransform.value?.scale ?: 1.0f
-        return (_brushRadius.value ?: 30f) / scale
-    }
 
     fun toggleEndless() {
         _isEndless.value = !(_isEndless.value ?: false)
@@ -411,9 +418,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _stabilizationSmoothing = MutableLiveData(60)
     val stabilizationSmoothing: LiveData<Int> = _stabilizationSmoothing
 
-    // Auto-enable stabilization when drawing a mask
-    val autoStabilizeWithMask = MutableLiveData(true)
-
     private val _orientation = MutableLiveData(0)
     val orientation: LiveData<Int> = _orientation
 
@@ -457,6 +461,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _frameBlending = MutableLiveData(10)
     val frameBlending: LiveData<Int> = _frameBlending
+
+    /**
+     * 0 = equal weights, 100 = maximum bias toward the newest / brightest frame.
+     * Only the two weighted-average effects consume it; Average, Median and Darken
+     * are unweighted by definition.
+     */
+    private val _blendBias = MutableLiveData(50)
+    val blendBias: LiveData<Int> = _blendBias
 
     // Skip frames feature: 1 = process all frames, 2 = skip every other frame, etc.
     private val _skipFrames = MutableLiveData(1)
@@ -506,6 +518,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _resolution = MutableLiveData(Settings.RES_1080P)
     val resolution: LiveData<Int> = _resolution
 
+    /**
+     * Still-image Save format. AUTO resolves to DNG for camera RAW, PNG for
+     * 16-bit TIFF/PNG, and JPEG for everything else (see ImageFormatRules).
+     */
+    private val _imageOutputFormat = MutableLiveData(ImageOutputFormat.AUTO)
+    val imageOutputFormat: LiveData<ImageOutputFormat> = _imageOutputFormat
+
     private val _encodingH265 = MutableLiveData(true)
     val encodingH265: LiveData<Boolean> = _encodingH265
 
@@ -515,7 +534,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isH265Supported = MutableLiveData(false)
     val isH265Supported: LiveData<Boolean> = _isH265Supported
 
-    private val _fileQuality = MutableLiveData(50)
+    private val _fileQuality = MutableLiveData(90)
     val fileQuality: LiveData<Int> = _fileQuality
 
     private val _outputFps = MutableLiveData(30)
@@ -614,6 +633,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _framesInput.value = input
         isMediaLoading.postValue(false)
         if (input != null) {
+            // A RAW session and an 8-bit session remember different Save formats.
+            restoreImageOutputFormatFor((input as? ImagesFramesInput)?.hasRawFrames == true)
             _firstFrame.value = input.firstFrame()
             _firstFrameMask.value = Mat()
             
@@ -695,10 +716,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         pendingFullResAction = null
     }
 
-    fun getFormattedExportName(extension: String): String {
+    fun getFormattedExportName(extension: String, overrides: RenderOverrides? = null): String {
         val originalName = (_framesInput.value?.name ?: "Timelapse").substringBeforeLast(".")
-        val effect = _visualEffect.value ?: Effect.NONE
-        val endless = if (_isEndless.value == true && effect.supportsEndless) "_Endless" else ""
+        val effect = overrides?.effect ?: _visualEffect.value ?: Effect.NONE
+        val isEndless = overrides?.endless ?: (_isEndless.value == true)
+        val endless = if (isEndless && effect.supportsEndless) "_Endless" else ""
         val effectName = if (effect != Effect.NONE) "_${effect.friendlyName.replace(" ", "")}" else ""
         return "${originalName}${effectName}${endless}.${extension}"
     }
@@ -716,7 +738,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     var experimentalRefinedUri: Uri? = null
 
     fun setProcessedImageUri(uri: Uri?) {
-        _processedImageUri.value = uri
+        // Format conversion runs on an IO thread; LiveData.setValue would throw
+        // "Cannot invoke setValue on a background thread" there.
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            _processedImageUri.value = uri
+        } else {
+            _processedImageUri.postValue(uri)
+        }
     }
 
     /**
@@ -771,11 +799,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // every gallery and player. The renderer already refuses to publish
                 // one, but Save/Share on the Finish screen can point at a stale or
                 // partial file, so the last write before MediaStore re-checks.
+                // A file that cannot be probed at all (null duration) is the same
+                // defect: the old `!= null && <= 0` test published it.
                 val sourceDurationMs = videoDurationMs(sourceFile)
-                if (sourceDurationMs != null && sourceDurationMs <= 0L) {
-                    Log.w("MainViewModel", "Refusing to save 0 ms video ${sourceFile.name}")
+                val unplayable = com.dan.timelapse.video.RenderOutput
+                    .unplayableReason(sourceDurationMs, sourceFile.length())
+                if (unplayable != null) {
+                    Log.w("MainViewModel", "Refusing to save $unplayable video ${sourceFile.name}")
                     withContext(Dispatchers.Main) {
-                        _toastMessage.value = "Not saved: this video has no playable frames."
+                        _toastMessage.value = "Not saved: this video $unplayable."
                     }
                     return@launch
                 }
@@ -843,7 +875,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         
         val collection = when (extension) {
             "mp4" -> MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            "jpg", "jpeg" -> MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            "jpg", "jpeg", "png", "dng", "tif", "tiff" ->
+                MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             else -> return candidate
         }
         
@@ -950,7 +983,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // not be registered as JPEG, or the extra precision is thrown away and
                 // some viewers refuse it.
                 val extension = sourceFile.extension.lowercase().ifBlank { "jpg" }
-                val mimeType = if (extension == "png") "image/png" else "image/jpeg"
+                val mimeType = ImageFormatRules.mimeForExtension(extension)
                 val uniqueFileName = getUniqueFileName(contentResolver, baseName, extension)
                 
                 val values = ContentValues().apply {
@@ -1130,17 +1163,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         currentRatioIndex = (currentRatioIndex + 1) % CropRatio.values().size
         _cropRatio.value = CropRatio.values()[currentRatioIndex]
     }
-
-    fun toggleStabilization() {
-        _isStabilized.value = !(_isStabilized.value ?: false)
-    }
     
     fun setStabilization(enabled: Boolean) {
         _isStabilized.value = enabled
-    }
-
-    fun toggleAlignToFirstFrame() {
-        _alignToFirstFrame.value = !(_alignToFirstFrame.value ?: true)
     }
 
     fun setAlignToFirstFrame(align: Boolean) {
@@ -1160,16 +1185,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** @param percent 0, 5 or 10 */
     fun setStabilizationCropPercent(percent: Int) {
         _stabilizationZoom.value = 1.0f + percent.coerceIn(0, 10) / 100.0f
-    }
-
-    fun toggleStabilizationZoom() {
-        // Retained for the existing mask menu: cycles 5% -> 10% -> off.
-        val current = _stabilizationZoom.value ?: 1.05f
-        _stabilizationZoom.value = when {
-            current < 1.02f -> 1.05f
-            current < 1.08f -> 1.10f
-            else -> 1.0f
-        }
     }
 
     fun setPreviewTransform(scale: Float, tx: Float, ty: Float) {
@@ -1235,6 +1250,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         triggerPreviewRefresh()
     }
 
+    fun setBlendBias(value: Int) {
+        val safeValue = value.coerceIn(0, 100)
+        if (_blendBias.value == safeValue) return
+        _blendBias.value = safeValue
+        invalidateRender()
+        triggerPreviewRefresh()
+    }
+
     private fun triggerPreviewRefresh() {
         _triggerPreviewRefresh.value = (_triggerPreviewRefresh.value ?: 0) + 1
     }
@@ -1248,9 +1271,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setPreviewFps(fps: Int) { _previewFps.value = fps }
     fun setFrameDuration(ms: Int) { _frameDuration.value = ms }
 
-    fun triggerStudioProcess(suppressAutoSave: Boolean = false) {
+    /**
+     * A one-shot override for non-interactive exports (e.g. batch video export).
+     * Written on Main by the caller, consumed once by the Activity's render
+     * observer. It never touches the LiveData that backs the Studio controls.
+     */
+    private var pendingRenderOverrides: RenderOverrides? = null
+
+    fun triggerStudioProcess(
+        suppressAutoSave: Boolean = false,
+        overrides: RenderOverrides? = null
+    ) {
         suppressAutoSaveOnce = suppressAutoSave
+        pendingRenderOverrides = overrides
         _triggerStudioProcess.value = Unit
+    }
+
+    /** Returns and clears the override so a later Studio render cannot inherit it. */
+    fun consumeRenderOverrides(): RenderOverrides? {
+        val overrides = pendingRenderOverrides
+        pendingRenderOverrides = null
+        return overrides
     }
 
     fun consumeAutoSaveSuppression(): Boolean {
@@ -1306,7 +1347,94 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private val PREFS_NAME = "TimeLapsePrefs"
+    private val KEY_RESTORE_FAILURES = "restore_failures"
+    private val MAX_RESTORE_FAILURES = 3
     private val SESSION_STATE_KEY = "session_state_json"
+
+    init {
+        try {
+            val prefs = getApplication<Application>()
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val restored = ImageOutputFormat.fromPref(
+                prefs.getString("image_output_format", null)
+            )
+            // Constructible from both threads (tests create it off-main). LiveData
+            // setValue throws there; postValue keeps the restore working either way.
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                _imageOutputFormat.value = restored
+            } else {
+                _imageOutputFormat.postValue(restored)
+            }
+        } catch (e: Exception) {
+            Log.w("MainViewModel", "Could not restore image output format", e)
+        }
+    }
+
+    fun setImageOutputFormat(format: ImageOutputFormat) {
+        _imageOutputFormat.value = format
+        val isRaw = (framesInput.value as? ImagesFramesInput)?.hasRawFrames == true
+        getApplication<Application>()
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(ImageFormatRules.preferenceKey(isRaw), format.prefKey)
+            // Keep the pre-3.1 key in sync so a downgrade still sees a sane value.
+            .putString("image_output_format", format.prefKey)
+            .apply()
+    }
+
+    private fun restoreImageOutputFormatFor(sourceIsRaw: Boolean) {
+        try {
+            val prefs = getApplication<Application>()
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val stored = prefs.getString(ImageFormatRules.preferenceKey(sourceIsRaw), null)
+                ?: prefs.getString("image_output_format", null)
+            _imageOutputFormat.value = ImageOutputFormat.fromPref(stored)
+        } catch (e: Exception) {
+            Log.w("MainViewModel", "Could not restore per-source image format", e)
+        }
+    }
+
+    /** The effective format after AUTO is resolved against the loaded source. */
+    fun resolvedImageOutputFormat(): ImageOutputFormat {
+        val input = framesInput.value
+        val isRaw = (input as? ImagesFramesInput)?.hasRawFrames == true
+        val isHighBit = input?.isHighBitDepth == true
+        return ImageFormatRules.resolve(
+            _imageOutputFormat.value ?: ImageOutputFormat.AUTO,
+            isRaw,
+            isHighBit
+        )
+    }
+
+    /**
+     * Re-encode the current still into [format] without re-rendering. Returns null
+     * on success. Called from the Finish screen's Save-format menu.
+     */
+    fun convertProcessedImageTo(format: ImageOutputFormat): String? {
+        val source = getProcessedImageFile() ?: return "no rendered image yet"
+        if (ImageOutputFormat.fromExtension(source.extension) == format) {
+            return null
+        }
+        val baseName = source.nameWithoutExtension
+            .removeSuffix("_${ImageOutputFormat.DNG.prefKey}")
+        val target = File(
+            source.parentFile ?: getApplication<Application>().cacheDir,
+            "${baseName}_${format.prefKey}.${format.extension}"
+        )
+        if (target.exists() && target.length() > 0L) {
+            setProcessedImageUri(Uri.fromFile(target))
+            return null
+        }
+        val error = ImageFormatConverter.convert(
+            source, target, format,
+            sourceRawPath = framesInput.value?.rawMetadataSource
+        )
+        if (error == null && target.exists() && target.length() > 0L) {
+            setProcessedImageUri(Uri.fromFile(target))
+            return null
+        }
+        return error ?: "conversion produced no file"
+    }
 
     /**
      * Keys written by the pre-3.0 session format. They belong to the session, not to
@@ -1319,7 +1447,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         "trim_end_ms", "auto_save_after_render", "is_endless", "frame_blending",
         "speed", "resolution", "encoding_h265", "preserve_audio", "output_fps",
         "file_quality", "full_res_export", "zoom_scale", "pan_x", "pan_y",
-        "trim_start_frame_index", "trim_end_frame_index", "last_media_uri"
+        "trim_start_frame_index", "trim_end_frame_index", "last_media_uri",
+        "blend_bias"
     )
 
     /**
@@ -1352,6 +1481,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveSession(context: Context) {
+        // The choke point for share sessions: a one-shot share grant is gone on the
+        // next launch, so persisting it would clear the user's real session.
+        if (isSharedMediaSession) {
+            Log.i("TimeLapse", "Skipping session save: shared media is not persistable")
+            return
+        }
         try {
             val input = framesInput.value
             val trimStartFrameIndex = if (input is ImagesFramesInput) _trimRange.value?.first ?: 0f else 0f
@@ -1397,8 +1532,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 trimStartFrameIndex = trimStartFrameIndex,
                 trimEndFrameIndex = trimEndFrameIndex,
                 outputFps = _outputFps.value ?: 30,
-                fileQuality = _fileQuality.value ?: 50,
-                fullResExport = isFullResExportEnabled.value ?: false
+                fileQuality = _fileQuality.value ?: 90,
+                fullResExport = isFullResExportEnabled.value ?: false,
+                blendBias = _blendBias.value ?: 50,
+                isStabilized = _isStabilized.value ?: false,
+                alignToFirstFrame = _alignToFirstFrame.value ?: false,
+                stabilizationSmoothing = _stabilizationSmoothing.value ?: 60,
+                stabilizationZoom = _stabilizationZoom.value ?: 1.05f
             )
 
             val json = sessionJson.encodeToString(state)
@@ -1420,11 +1560,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * A restored session is not always recoverable (a dead cloud video can still
+     * construct a 100-frame clip; a corrupt file can keep failing). After a few
+     * consecutive failures the session is cleared instead of being kept forever.
+     */
+    fun noteRestoreSuccess(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().remove(KEY_RESTORE_FAILURES).apply()
+    }
+
+    /** @return true when the session has now failed to restore [MAX_RESTORE_FAILURES] times in a row. */
+    fun noteRestoreFailure(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val count = prefs.getInt(KEY_RESTORE_FAILURES, 0) + 1
+        prefs.edit().putInt(KEY_RESTORE_FAILURES, count).apply()
+        return count >= MAX_RESTORE_FAILURES
+    }
+
+    /** True when a persisted session exists, so "Load last session" can be enabled honestly. */
+    fun hasSavedSession(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.contains(SESSION_STATE_KEY) || prefs.contains("last_media_uri")
+    }
+
     fun loadLastSession(context: Context): Pair<Uri?, String?> {
         try {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val json = prefs.getString(SESSION_STATE_KEY, null)
-            var uri: Uri? = null
+            var uri: Uri?
 
             if (json != null) {
                 try {
@@ -1453,6 +1617,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _outputFps.value = state.outputFps
                     _fileQuality.value = state.fileQuality
                     isFullResExportEnabled.value = state.fullResExport
+                    _blendBias.value = state.blendBias
+                    _isStabilized.value = state.isStabilized
+                    _alignToFirstFrame.value = state.alignToFirstFrame
+                    _stabilizationSmoothing.value = state.stabilizationSmoothing.coerceIn(5, 200)
+                    _stabilizationZoom.value = state.stabilizationZoom.coerceIn(1.0f, 1.1f)
                     _previewTransform.value = PreviewTransformState(state.zoomScale, state.panX, state.panY)
                     // Sync trim ms and frame-index values for audio muxing
                     setTrimRange(state.trimStart, state.trimEnd)
@@ -1519,7 +1688,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _lastCodec.value = Codec.values().find { it.fourCC == prefs.getString("last_codec", "h264") } ?: Codec.H264
         _trimStartMs.value = prefs.getLong("trim_start_ms", 0L)
         _trimEndMs.value = prefs.getLong("trim_end_ms", 0L)
-        _autoSaveAfterRender.value = prefs.getBoolean("auto_save_after_render", true)
+        // Requirement C3: never save unless the user asks. Keep the default in sync with
+        // the field initializer; an absent key used to flip the switch ON at startup.
+        _autoSaveAfterRender.value = prefs.getBoolean("auto_save_after_render", false)
         _isEndless.value = prefs.getBoolean("is_endless", false)
         _frameBlending.value = prefs.getInt("frame_blending", 10)
         _speed.value = prefs.getInt("speed", 1)
@@ -1528,7 +1699,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _preserveAudio.value = prefs.getBoolean("preserve_audio", true)
         _outputFps.value = prefs.getInt("output_fps", 30)
         _fileQuality.value = prefs.getInt("file_quality", 50)
+        _blendBias.value = prefs.getInt("blend_bias", 50)
         isFullResExportEnabled.value = prefs.getBoolean("full_res_export", false)
+        _imageOutputFormat.value = ImageOutputFormat.fromPref(
+            prefs.getString("image_output_format", null)
+        )
         
         // Load zoom/pan
         val zoomScale = prefs.getFloat("zoom_scale", 1.0f)
@@ -1541,20 +1716,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val uriString = prefs.getString("last_media_uri", null)
         val uri = uriString?.let { Uri.parse(it) }
-        
-        // Check if the saved media file still exists before loading
-        if (uri != null) {
-            try {
-                if (DocumentFile.fromSingleUri(getApplication(), uri)?.exists() != true) {
-                    Log.w("TimeLapse", "Saved media file no longer exists, clearing session")
-                    clearSession()
-                    return Pair(null, null)
-                }
-            } catch (e: Exception) {
-                Log.w("TimeLapse", "Could not check file existence, proceeding anyway", e)
-            }
-        }
-        
+
+        // No existence gate here: the JSON path documents why. `DocumentFile.fromSingleUri`
+        // is always false for a document inside a granted TREE, and `checkUriPermission`
+        // does not see tree descendants, so this legacy gate cleared valid folder
+        // sessions. `MainActivity.isUriAccessible` is the ONE gate; the per-source
+        // loaders clear the session when a file is genuinely gone.
+
         return Pair(uri, null)
     }
 
