@@ -8,16 +8,16 @@ Most timelapse apps simply speed a video up. TimeLapse works on the frames thems
 
 - Open a video, an image sequence, a folder, or camera RAW files. Shared photos and videos from other apps open here too.
 - Crop, rotate, stabilize, and mask a moving subject so it stays still while the rest of the frame is aligned.
-- Blend a window of frames with average, median, HDR, light trails, motion blur, long exposure, Clean Stack, or Super Resolution.
+- Blend a window of frames with average, median, HDR, light trails, motion blur, long exposure, Clean Stack, Star Stack, or Super Resolution.
 - Export the rendered video, save a still, or export any frame or every frame as an image.
 
 ## The four tabs
 
 **Media.** Load a video, an image sequence, or a folder. The last source reopens when you come back. You can also share photos, videos, or RAW files into TimeLapse from any other app.
 
-**Adjust.** Trim the clip, crop, rotate, and stabilize. Smooth mode removes shake but keeps a pan. Anchor mode is for a locked-off camera. The mask editor lets you paint over a moving subject so it does not pull the alignment around. It has undo and redo.
+**Adjust.** Trim the clip, crop, rotate, and stabilize. Stabilization tracks the scene for handheld clips or the stars for night sky. Pick Crop to fill, Fixed frame, or Expand canvas for the output. The mask editor lets you paint over a moving subject so it does not pull the alignment around. It has undo and redo.
 
-**Effects.** An effect blends several frames into each output frame. Average, motion blur, lighten average, and sum smooth water and create long exposures. Median, darken, and Clean Stack cut noise and remove moving people. Light trails, HDR, motion extraction, and transition add creative looks. Super Resolution combines a burst into a larger image.
+**Effects.** An effect blends several frames into each output frame. Average, motion blur, lighten average, and sum smooth water and create long exposures. Median and darken cut noise and remove moving people. Clean Stack blends 8 to 30 photos or video frames into one cleaner still. Star Stack combines a night burst into one deep-sky still. Light trails, HDR, motion extraction, and transition add creative looks. Super Resolution combines a burst into a larger image.
 
 **Save.** Export the video with FPS, bitrate, and H.265 when the phone supports it. Save the current frame as a still, or export all rendered frames as separate images. Stills can be JPEG, PNG, 16-bit TIFF, or a 16-bit linear DNG.
 
