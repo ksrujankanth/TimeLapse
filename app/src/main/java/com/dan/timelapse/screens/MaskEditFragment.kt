@@ -239,53 +239,7 @@ class MaskEditFragment : Fragment() {
                 if (checked) activity.startPreviewLoop(Int.MAX_VALUE) else activity.stopPreviewLoop()
             }
 
-            val modeGroup = sheetView.findViewById<android.widget.RadioGroup>(R.id.maskModeGroup)
-            val smoothGroup = sheetView.findViewById<android.widget.RadioGroup>(R.id.maskSmoothGroup)
-            val cropGroup = sheetView.findViewById<android.widget.RadioGroup>(R.id.maskCropGroup)
-
-            modeGroup.check(
-                if (model.alignToFirstFrame.value == true) R.id.maskModeLock else R.id.maskModeSmooth
-            )
-            val smoothing = model.stabilizationSmoothing.value ?: 60
-            smoothGroup.check(
-                when {
-                    smoothing <= 35 -> R.id.maskSmoothLight
-                    smoothing <= 90 -> R.id.maskSmoothMedium
-                    else -> R.id.maskSmoothStrong
-                }
-            )
-            val cropPercent = (((model.stabilizationZoom.value ?: 1.05f) - 1f) * 100).toInt()
-            cropGroup.check(
-                when {
-                    cropPercent < 1 -> R.id.maskCropNone
-                    cropPercent <= 7 -> R.id.maskCropFive
-                    else -> R.id.maskCropTen
-                }
-            )
-
-            // Listeners after the initial checks so opening the sheet never changes settings.
-            modeGroup.setOnCheckedChangeListener { _, id ->
-                model.setAlignToFirstFrame(id == R.id.maskModeLock)
-            }
-            smoothGroup.setOnCheckedChangeListener { _, id ->
-                model.setStabilizationSmoothing(
-                    when (id) {
-                        R.id.maskSmoothLight -> 30
-                        R.id.maskSmoothMedium -> 60
-                        else -> 120
-                    }
-                )
-            }
-            cropGroup.setOnCheckedChangeListener { _, id ->
-                model.setStabilizationCropPercent(
-                    when (id) {
-                        R.id.maskCropNone -> 0
-                        R.id.maskCropFive -> 5
-                        else -> 10
-                    }
-                )
-            }
-
+            // Stabilization mode, smoothing and canvas controls live on the Transform tab.
             sheetView.findViewById<com.google.android.material.button.MaterialButton>(R.id.maskUndo).apply {
                 isEnabled = maskView.canUndo()
                 setOnClickListener { maskView.undo(); sheet.dismiss() }

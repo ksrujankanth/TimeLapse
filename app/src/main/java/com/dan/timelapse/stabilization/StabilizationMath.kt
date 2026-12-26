@@ -2,6 +2,7 @@ package com.dan.timelapse.stabilization
 
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.hypot
@@ -9,6 +10,34 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
+
+/** What the tracker should follow for motion estimation. */
+enum class StabilizationTrackTarget {
+    AUTO,
+    SCENE,
+    STARS,
+    MASK
+}
+
+/** Which analysed frame is the Lock target. */
+enum class StabilizationReferenceFrame {
+    FIRST,
+    MIDDLE,
+    PICKED
+}
+
+/** How the corrected frames fit the output canvas. */
+enum class StabilizationCanvasMode {
+    CROP_TO_FILL,
+    FIXED_FRAME,
+    EXPAND_CANVAS
+}
+
+/** What Crop to fill does when the solved zoom exceeds the max crop. */
+enum class StabilizationCropOverflow {
+    REDUCE_TO_FIT,
+    EXPAND_CANVAS
+}
 
 /**
  * Pure camera-path math for the stabilizer. No Android, no OpenCV, so every
@@ -129,13 +158,116 @@ data class StabilizationPlan(
     val warps: List<Affine>,
     val zoom: Double,
     val residualRmsPx: Double,
-    val analyzedFrames: Int
+    val analyzedFrames: Int,
+    /** Output canvas in pixels. Equals the input size unless [expanded] is true. */
+    val canvasWidth: Int = 0,
+    val canvasHeight: Int = 0,
+    /** True when the frame expands (panorama / no-crop) instead of cropping. */
+    val expanded: Boolean = false,
+    /** Zoom that would have been needed to cover the correction envelope. */
+    val requiredZoom: Double = zoom,
+    /** True when uncovered output areas must be black rather than replicated. */
+    val blackEdges: Boolean = expanded,
+    /** True when Crop to fill had to clamp the solved zoom to the user's cap. */
+    val cropCapped: Boolean = false,
+    /** True when an expanded union had to be scaled down to fit the encoder cap. */
+    val canvasScaledDown: Boolean = false
 ) {
     val isEmpty: Boolean get() = warps.isEmpty()
 }
 
 /** Hard ceiling on how much of the frame we will crop. */
-const val MAX_AUTO_CROP_ZOOM = 1.10
+const val MAX_AUTO_CROP_ZOOM = 1.25
+const val DEFAULT_CROP_ZOOM = 1.10f
+
+/** Upper bound for pre-stride (step=1) video analysis on low Input Speeds. */
+const val PRE_STRIDE_MAX_SOURCE_FRAMES = 1500
+
+/** How pass 1 samples the source path and how many path frames one output step spans. */
+data class StabilizationSampling(
+    val analysisStep: Int,
+    val pathStride: Int,
+    val preStride: Boolean
+)
+
+/**
+ * Low-stride video analyses every source frame and samples warps at delivered
+ * ordinals; higher strides and image sequences analyse delivered frames only.
+ */
+fun stabilizationSampling(
+    step: Int,
+    sourceFrames: Int,
+    isVideo: Boolean,
+    maxPreStrideSourceFrames: Int = PRE_STRIDE_MAX_SOURCE_FRAMES
+): StabilizationSampling {
+    val requested = step.coerceAtLeast(1)
+    val span = sourceFrames.coerceAtLeast(1)
+    val preStride = isVideo &&
+        requested > 1 &&
+        requested <= 4 &&
+        span <= maxPreStrideSourceFrames
+    return if (preStride) {
+        StabilizationSampling(analysisStep = 1, pathStride = requested, preStride = true)
+    } else {
+        StabilizationSampling(analysisStep = requested, pathStride = 1, preStride = false)
+    }
+}
+
+/** Smoothing strength is stored in output-playback milliseconds. */
+const val STABILIZATION_SMOOTHING_MIN_MS = 150
+const val STABILIZATION_SMOOTHING_MAX_MS = 1500
+const val STABILIZATION_SMOOTHING_DEFAULT_MS = 500
+
+/**
+ * Convert output-playback smoothing to a Gaussian sigma in analysed path frames.
+ *
+ * Output seconds are anchored to the exported playback FPS, not source FPS, so
+ * 24/30/60/120 fps inputs and hyperlapses keep the same temporal feel.
+ */
+fun stabilizationSigmaFrames(smoothingMs: Int, outputFps: Int): Double {
+    val ms = smoothingMs.coerceIn(
+        STABILIZATION_SMOOTHING_MIN_MS,
+        STABILIZATION_SMOOTHING_MAX_MS
+    )
+    return (ms / 1000.0) * outputFps.coerceAtLeast(1)
+}
+
+/**
+ * Window width passed to [buildPlan] (sigma = window / 6).
+ *
+ * When analysis runs pre-stride on every source frame, one output frame spans
+ * [analysisStride] analysed samples, so the sigma is multiplied by the stride.
+ */
+fun stabilizationWindowFrames(
+    smoothingMs: Int,
+    outputFps: Int,
+    analysisStride: Int = 1
+): Int {
+    val sigma = stabilizationSigmaFrames(smoothingMs, outputFps) *
+        analysisStride.coerceAtLeast(1)
+    return max(2, kotlin.math.round(sigma * 6.0).toInt())
+}
+
+/**
+ * Re-express a cumulative path as maps from every frame into [referenceOrdinal]
+ * instead of frame 0. Used by Lock's reference-frame choice.
+ */
+fun rebaseCumulativePath(
+    cumulative: List<CamState>,
+    referenceOrdinal: Int,
+    centerX: Double,
+    centerY: Double
+): List<CamState> {
+    if (cumulative.isEmpty()) return cumulative
+    val held = holdInvalid(cumulative)
+    val ref = referenceOrdinal.coerceIn(0, held.lastIndex)
+    val refInverse = held[ref].toAffine(centerX, centerY).inverse()
+    return cumulative.map { state ->
+        refInverse
+            .compose(state.toAffine(centerX, centerY))
+            .toCamState(centerX, centerY, state.valid)
+    }
+}
 
 /**
  * Estimation noise floor. A locked-off shot should not be resampled at all, so
@@ -365,13 +497,29 @@ fun buildPlan(
     maxCrop: Double,
     centerX: Double,
     centerY: Double,
-    cropOverride: Double? = null
+    cropOverride: Double? = null,
+    /** Back-compat switch: true selects EXPAND_CANVAS. */
+    expandCanvas: Boolean = false,
+    /** Guard against an unbounded panorama canvas on very long clips. */
+    maxCanvasEdge: Int = 4096,
+    /** Encoder-safe pixel ceiling: 4K (3840x2160) even when both edges fit 4096. */
+    maxCanvasPixels: Int = 3840 * 2160,
+    canvasMode: StabilizationCanvasMode = if (expandCanvas) {
+        StabilizationCanvasMode.EXPAND_CANVAS
+    } else {
+        StabilizationCanvasMode.CROP_TO_FILL
+    },
+    cropOverflow: StabilizationCropOverflow = StabilizationCropOverflow.REDUCE_TO_FIT,
+    rollStabilization: Boolean = true
 ): StabilizationPlan {
     if (cumulative.isEmpty()) {
-        return StabilizationPlan(emptyList(), 1.0, 0.0, 0)
+        return StabilizationPlan(
+            emptyList(), 1.0, 0.0, 0, width, height, false, 1.0,
+            blackEdges = canvasMode != StabilizationCanvasMode.CROP_TO_FILL
+        )
     }
 
-    // W_i: maps frame i back to the first analyzed frame (inverse camera path).
+    // W_i: maps frame i back to the reference analyzed frame (inverse camera path).
     val inversePath = holdInvalid(cumulative)
     // P_i: the camera path itself, i.e. where the content actually moved.
     val cameraPath = inversePath.map { state ->
@@ -379,7 +527,9 @@ fun buildPlan(
             .inverse()
             .toCamState(centerX, centerY, state.valid)
     }
-    val sigma = (smoothingWindow.coerceIn(2, 400)) / 6.0
+    // The UI expresses smoothing as output-time seconds converted to path frames;
+    // do not clamp the window to the old 400-frame UI slider ceiling.
+    val sigma = smoothingWindow.coerceAtLeast(2) / 6.0
     val desiredPath = if (anchor) {
         List(cameraPath.size) { CamState() }
     } else {
@@ -398,33 +548,154 @@ fun buildPlan(
         desiredPath[i].toAffine(centerX, centerY)
             .compose(inversePath[i].toAffine(centerX, centerY))
     }
-    val correctionStates = corrections
+    val snapped = corrections
         .map { it.toCamState(centerX, centerY) }
         .map { snapDeadband(it) }
+    // Roll off keeps the centre translation correction and discards the rotation.
+    val correctionStates = if (rollStabilization) snapped else snapped.map { it.copy(angle = 0.0) }
 
     val rawZoom = requiredZoom(width, height, correctionStates)
     val cap = maxCrop.coerceIn(1.0, MAX_AUTO_CROP_ZOOM)
     val zoom = (cropOverride ?: rawZoom).coerceIn(1.0, cap)
-    val crop = Affine.zoom(centerX, centerY, zoom)
 
-    val warps = ArrayList<Affine>(corrections.size)
     var sumSq = 0.0
+    if (!anchor) {
+        for (i in corrections.indices) {
+            val residualX = cameraPath[i].tx - desiredPath[i].tx
+            val residualY = cameraPath[i].ty - desiredPath[i].ty
+            sumSq += residualX * residualX + residualY * residualY
+        }
+    }
+    val rms = if (corrections.isEmpty()) 0.0 else sqrt(sumSq / corrections.size)
+
+    val shouldExpand = canvasMode == StabilizationCanvasMode.EXPAND_CANVAS ||
+        (
+            canvasMode == StabilizationCanvasMode.CROP_TO_FILL &&
+                cropOverride == null &&
+                cropOverflow == StabilizationCropOverflow.EXPAND_CANVAS &&
+                rawZoom > cap + 1e-6
+            )
+    if (shouldExpand) {
+        // No crop and no pixel discarded: place every corrected frame on a canvas
+        // large enough to contain the union of all frames. This is the no-zoom
+        // ("panorama") counterpart to crop-based stabilization: on a moving sky
+        // it keeps the stars locked while new sky enters from the edges over time.
+        // The canvas is scaled down only if it would exceed maxCanvasEdge.
+        val stateAffines = correctionStates.map { it.toAffine(centerX, centerY) }
+        var minX = Double.MAX_VALUE
+        var minY = Double.MAX_VALUE
+        var maxX = -Double.MAX_VALUE
+        var maxY = -Double.MAX_VALUE
+        val corners = doubleArrayOf(
+            0.0, 0.0,
+            width.toDouble(), 0.0,
+            0.0, height.toDouble(),
+            width.toDouble(), height.toDouble()
+        )
+        for (a in stateAffines) {
+            var k = 0
+            while (k < corners.size) {
+                val x = corners[k]
+                val y = corners[k + 1]
+                val tx = a.x(x, y)
+                val ty = a.y(x, y)
+                if (tx < minX) minX = tx
+                if (tx > maxX) maxX = tx
+                if (ty < minY) minY = ty
+                if (ty > maxY) maxY = ty
+                k += 2
+            }
+        }
+        if (minX == Double.MAX_VALUE) {
+            minX = 0.0; minY = 0.0; maxX = width.toDouble(); maxY = height.toDouble()
+        }
+        val unionW = (maxX - minX).coerceAtLeast(1.0)
+        val unionH = (maxY - minY).coerceAtLeast(1.0)
+        val edge = if (maxCanvasEdge > 0) maxCanvasEdge.toDouble() else Double.MAX_VALUE
+        val edgeScale = if (maxOf(unionW, unionH) > edge) edge / maxOf(unionW, unionH) else 1.0
+        val area = unionW * unionH
+        val pixelScale = if (maxCanvasPixels > 0 && area > maxCanvasPixels) {
+            sqrt(maxCanvasPixels.toDouble() / area)
+        } else 1.0
+        // Both constraints must hold: long edge <= encoder ceiling AND total pixels
+        // <= 4K, because some encoders accept 4096 on each axis only at a lower area.
+        var scale = minOf(edgeScale, pixelScale)
+        var wEven = (((ceil(unionW * scale - 1e-9).toInt() + 1) / 2) * 2).coerceAtLeast(2)
+        var hEven = (((ceil(unionH * scale - 1e-9).toInt() + 1) / 2) * 2).coerceAtLeast(2)
+        // Even-dimension rounding can push the product just over the pixel ceiling;
+        // shrink slightly until the rounded canvas itself satisfies the cap.
+        var guard = 0
+        while (maxCanvasPixels > 0 &&
+            wEven.toLong() * hEven.toLong() > maxCanvasPixels &&
+            guard++ < 4
+        ) {
+            val shrink = sqrt(maxCanvasPixels.toDouble() / (wEven.toLong() * hEven.toLong()))
+            scale *= shrink * 0.999
+            wEven = (((ceil(unionW * scale - 1e-9).toInt() + 1) / 2) * 2).coerceAtLeast(2)
+            hEven = (((ceil(unionH * scale - 1e-9).toInt() + 1) / 2) * 2).coerceAtLeast(2)
+        }
+        val placement = Affine(
+            scale, 0.0, -minX * scale,
+            0.0, scale, -minY * scale
+        )
+        val warps = stateAffines.map { placement.compose(it) }
+        return StabilizationPlan(
+            warps = warps,
+            zoom = 1.0,
+            residualRmsPx = rms,
+            analyzedFrames = cumulative.size,
+            canvasWidth = wEven,
+            canvasHeight = hEven,
+            expanded = true,
+            requiredZoom = rawZoom,
+            blackEdges = true,
+            cropCapped = false,
+            canvasScaledDown = scale < 1.0 - 1e-9
+        )
+    }
+
+    if (canvasMode == StabilizationCanvasMode.FIXED_FRAME) {
+        // Real stabilization warps at 1.0x zoom. Uncovered margins are black; this
+        // replaces the old "Max crop: None" passthrough that applied no correction.
+        val warps = correctionStates.map { it.toAffine(centerX, centerY) }
+        return StabilizationPlan(
+            warps = warps,
+            zoom = 1.0,
+            residualRmsPx = rms,
+            analyzedFrames = cumulative.size,
+            canvasWidth = width,
+            canvasHeight = height,
+            expanded = false,
+            requiredZoom = rawZoom,
+            blackEdges = true,
+            cropCapped = rawZoom > cap + 1e-6
+        )
+    }
+
+    val crop = Affine.zoom(centerX, centerY, zoom)
+    val warps = ArrayList<Affine>(corrections.size)
     for (i in corrections.indices) {
         // With a crop budget of 1.0 the correction cannot be covered by any zoom, so
         // the raw motion would be applied with BORDER_REPLICATE and smear one edge
-        // column across the frame. "Max crop: None" must mean a clean passthrough.
+        // column across the frame. A zero crop budget is a clean passthrough in
+        // CROP_TO_FILL; use FIXED_FRAME for a real warp with black edges.
         val clamped = if (zoom > 1.0000001) {
             clampToCrop(width, height, correctionStates[i], zoom)
         } else {
             CamState()
         }
-        if (!anchor) {
-            val residualX = cameraPath[i].tx - desiredPath[i].tx
-            val residualY = cameraPath[i].ty - desiredPath[i].ty
-            sumSq += residualX * residualX + residualY * residualY
-        }
         warps.add(crop.compose(clamped.toAffine(centerX, centerY)))
     }
-    val rms = if (warps.isEmpty()) 0.0 else sqrt(sumSq / warps.size)
-    return StabilizationPlan(warps, zoom, rms, cumulative.size)
+    return StabilizationPlan(
+        warps = warps,
+        zoom = zoom,
+        residualRmsPx = rms,
+        analyzedFrames = cumulative.size,
+        canvasWidth = width,
+        canvasHeight = height,
+        expanded = false,
+        requiredZoom = rawZoom,
+        blackEdges = false,
+        cropCapped = rawZoom > cap + 1e-6
+    )
 }

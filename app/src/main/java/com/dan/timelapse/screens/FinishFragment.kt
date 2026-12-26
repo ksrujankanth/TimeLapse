@@ -14,6 +14,7 @@ import com.dan.timelapse.R
 import com.dan.timelapse.VideoProcessor
 import com.dan.timelapse.databinding.TrayFinishBinding
 import com.dan.timelapse.export.ProcessedFrameSink
+import com.dan.timelapse.framesinput.FramesInput
 import com.dan.timelapse.framesinput.ImagesFramesInput
 import com.dan.timelapse.output.ImageOutputFormat
 import com.dan.timelapse.utils.InputSpeed
@@ -46,6 +47,12 @@ class FinishFragment : AppFragment() {
         model.isSaveReady.observe(viewLifecycleOwner, Observer { isReady ->
             updateView(isReady)
         })
+
+        // A setting changed after a render (e.g. input speed) leaves the file on
+        // disk stale; Save/Share must not hand it over as if it were current.
+        model.isRenderValid.observe(viewLifecycleOwner) {
+            updateView(model.isSaveReady.value == true)
+        }
 
         model.toastMessage.observe(viewLifecycleOwner) { message ->
             showToast(message)
@@ -112,10 +119,7 @@ class FinishFragment : AppFragment() {
 
         // Share Image Button (60%)
         binding.btnShareImage.setOnClickListener {
-            val format = model.resolvedImageOutputFormat()
-            val needsRender = model.isFullResExportEnabled.value == true ||
-                (format != ImageOutputFormat.JPEG && model.getProcessedImageFile() == null)
-            if (needsRender) {
+            if (stillNeedsRender()) {
                 model.pendingFullResAction = "SHARE"
                 showToast(getString(R.string.toast_rendering_fullres))
                 model.triggerFullResRender()
@@ -127,7 +131,9 @@ class FinishFragment : AppFragment() {
                 if (renderedImage != null) {
                     (requireActivity() as? MainActivity)?.shareFileUri(renderedImage)
                 } else {
-                    val bitmap = activity?.getRenderedVideoFrame() ?: activity?.getCurrentPreviewBitmap()
+                    val bitmap = activity?.getRenderedVideoFrame()
+                        ?: activity?.getSelectedSourceFrameBitmap()
+                        ?: activity?.getCurrentPreviewBitmap()
                     bitmap?.let { activity?.shareImage(it) } ?: showToast(getString(R.string.toast_no_image))
                 }
             }
@@ -135,10 +141,7 @@ class FinishFragment : AppFragment() {
 
         // Save Image to Gallery Button (20%)
         binding.btnSaveImageGallery.setOnClickListener {
-            val format = model.resolvedImageOutputFormat()
-            val needsRender = model.isFullResExportEnabled.value == true ||
-                (format != ImageOutputFormat.JPEG && model.getProcessedImageFile() == null)
-            if (needsRender) {
+            if (stillNeedsRender()) {
                 model.pendingFullResAction = "SAVE"
                 showToast(getString(R.string.toast_rendering_fullres))
                 model.triggerFullResRender()
@@ -152,7 +155,9 @@ class FinishFragment : AppFragment() {
                     // This branch has no rendered Mat, so it can only encode the
                     // 8-bit preview bitmap. JPEG is the honest format for that.
                     val imageName = model.getFormattedExportName("jpg")
-                    val bitmap = activity?.getRenderedVideoFrame() ?: activity?.getCurrentPreviewBitmap()
+                    val bitmap = activity?.getRenderedVideoFrame()
+                        ?: activity?.getSelectedSourceFrameBitmap()
+                        ?: activity?.getCurrentPreviewBitmap()
                     bitmap?.let {
                         model.saveImageToGallery(it, imageName)
                         showToast(getString(R.string.toast_saving_image))
@@ -263,7 +268,8 @@ class FinishFragment : AppFragment() {
         sheet.setContentView(sheetView)
 
         val group = sheetView.findViewById<android.widget.RadioGroup>(R.id.imageFormatGroup)
-        val checkedId = when (model.imageOutputFormat.value ?: ImageOutputFormat.AUTO) {
+        val selected = model.imageOutputFormat.value ?: ImageOutputFormat.AUTO
+        val checkedId = when (selected) {
             ImageOutputFormat.AUTO -> R.id.formatAuto
             ImageOutputFormat.DNG -> R.id.formatDng
             ImageOutputFormat.TIFF -> R.id.formatTiff
@@ -271,6 +277,43 @@ class FinishFragment : AppFragment() {
             ImageOutputFormat.JPEG -> R.id.formatJpeg
         }
         group.check(checkedId)
+
+        // DNG/TIFF are advanced, source-specific formats. Regular JPEG/video
+        // users see Auto/JPEG/PNG first; DNG and TIFF appear automatically for
+        // RAW or high-bit sources (or when one is already selected), and any
+        // user can reveal them explicitly with "More formats".
+        val input = model.framesInput.value
+        val isRawSource = (input as? ImagesFramesInput)?.hasRawFrames == true
+        val isHighBitSource = input?.isHighBitDepth == true
+        val dngRow = sheetView.findViewById<View>(R.id.formatDng)
+        val tiffRow = sheetView.findViewById<View>(R.id.formatTiff)
+        val moreButton = sheetView.findViewById<View>(R.id.btnMoreFormats)
+        val advancedByDefault = isRawSource || isHighBitSource ||
+            selected == ImageOutputFormat.DNG || selected == ImageOutputFormat.TIFF
+        fun showAdvanced(visible: Boolean) {
+            val visibility = if (visible) View.VISIBLE else View.GONE
+            dngRow.visibility = visibility
+            tiffRow.visibility = visibility
+            moreButton.visibility = if (visible) View.GONE else View.VISIBLE
+        }
+        showAdvanced(advancedByDefault)
+        moreButton.setOnClickListener { showAdvanced(true) }
+
+        val resolved = model.resolvedImageOutputFormat()
+        val formatNote = if (selected == ImageOutputFormat.AUTO) {
+            getString(R.string.format_helper_auto, resolved.label)
+        } else {
+            getString(R.string.format_helper_selected, selected.label)
+        }
+        val helperParts = mutableListOf(
+            formatNote,
+            getString(R.string.format_helper_16bit)
+        )
+        if (resolvedEffect().baseEffect == Effect.LIGHTEST_PIXELS) {
+            helperParts.add(getString(R.string.format_helper_light_trails))
+        }
+        sheetView.findViewById<android.widget.TextView>(R.id.textFormatHelper).text =
+            helperParts.joinToString("\n")
 
         group.setOnCheckedChangeListener { _, id ->
             val format = when (id) {
@@ -287,11 +330,13 @@ class FinishFragment : AppFragment() {
             sheet.dismiss()
             (requireActivity() as? MainActivity)?.enterFrameSelectionMode()
         }
-        // Export all frames: available whenever an image sequence is loaded, not
-        // only for folders. Lives here (save surface), not in the Source overflow.
+        // Export all frames: available for any loaded source (video or image
+        // sequence), except effects that produce ONE still image — there is no
+        // rendered frame sequence to export for Clean Stack, Star Stack or MFSR.
         val exportRow = sheetView.findViewById<View>(R.id.rowExportFrames)
+        val exportInput = model.framesInput.value
         exportRow.visibility =
-            if (model.framesInput.value is ImagesFramesInput) View.VISIBLE else View.GONE
+            if (exportInput != null && !resolvedEffect().isStillOnly) View.VISIBLE else View.GONE
         exportRow.setOnClickListener {
             sheet.dismiss()
             showFramesExportDialog()
@@ -313,8 +358,12 @@ class FinishFragment : AppFragment() {
             showToast(getString(R.string.export_frames_busy))
             return
         }
-        val input = model.framesInput.value as? ImagesFramesInput ?: return
+        val input = model.framesInput.value ?: return
         val effect = resolvedEffect()
+        if (effect.isStillOnly) {
+            showToast(getString(R.string.export_frames_still_effect))
+            return
+        }
         val format = model.resolvedImageOutputFormat()
         val frames = plannedOutputFrames(input, effect)
         if (frames < 2) {
@@ -354,7 +403,7 @@ class FinishFragment : AppFragment() {
     }
 
     /** Output frames this render will produce, matching VideoProcessor's arithmetic. */
-    private fun plannedOutputFrames(input: ImagesFramesInput, effect: Effect): Int {
+    private fun plannedOutputFrames(input: FramesInput, effect: Effect): Int {
         val last = (input.size - 1).coerceAtLeast(0)
         val trim = model.trimRange.value ?: Pair(1f, input.size.toFloat())
         val start = (trim.first.toInt() - 1).coerceIn(0, last)
@@ -413,7 +462,7 @@ class FinishFragment : AppFragment() {
     }
 
     private fun startFramesExport(
-        input: ImagesFramesInput,
+        input: FramesInput,
         folderName: String,
         format: ImageOutputFormat,
         plannedFrames: Int
@@ -620,9 +669,32 @@ class FinishFragment : AppFragment() {
         })
     }
 
+    /**
+     * True when the still must be rendered before it can be shared or saved.
+     *
+     * A rendered still whose settings changed since (new effect, intensity, input
+     * speed…) holds pixels from the OLD settings, so re-render it from the current
+     * ones instead of shipping it. A still that was never rendered is NOT stale:
+     * the handlers fall back to the current frame, and blocking that would hide a
+     * working action.
+     */
+    private fun stillNeedsRender(): Boolean {
+        val format = model.resolvedImageOutputFormat()
+        val rendered = model.getProcessedImageFile()
+        val stale = rendered != null && model.isStillRenderValid.value != true
+        return model.isFullResExportEnabled.value == true ||
+            (format != ImageOutputFormat.JPEG && rendered == null) ||
+            stale
+    }
+
     private fun updateView(isReady: Boolean) {
         val isMFSR = model.visualEffect.value == Effect.SUPER_RESOLUTION
-        val videoReady = isReady && !isMFSR
+        // `isReady` only says a render happened. It must ALSO match the current
+        // settings: after an input-speed change the file on disk is from the old
+        // speed, and Save/Share would publish the wrong clip.
+        val videoFresh = model.isRenderValid.value == true
+        val videoReady = isReady && !isMFSR && videoFresh &&
+            model.processedVideoUri.value != null
         // A still can be exported from the live preview even before a video render:
         // the image handler already has that fallback. Gating it on videoReady hid a
         // working action behind a disabled button.
@@ -643,8 +715,14 @@ class FinishFragment : AppFragment() {
         binding.btnSaveImageGallery.alpha = 1f
 
         binding.tvVideoHint.visibility = if (videoReady) View.GONE else View.VISIBLE
+        val staleVideo = isReady && !isMFSR && !videoFresh &&
+            model.processedVideoUri.value != null
         binding.tvVideoHint.text = getString(
-            if (isMFSR) R.string.finish_video_mfsr else R.string.finish_video_not_ready
+            when {
+                isMFSR -> R.string.finish_video_mfsr
+                staleVideo -> R.string.finish_video_stale
+                else -> R.string.finish_video_not_ready
+            }
         )
         
         // Update helper text with resolution info
@@ -684,7 +762,12 @@ class FinishFragment : AppFragment() {
             getString(R.string.current_frame)
         }
         val format = model.resolvedImageOutputFormat()
-        binding.textImageHelper.text = "$frameText · ${format.label}"
+        val requested = model.imageOutputFormat.value ?: ImageOutputFormat.AUTO
+        binding.textImageHelper.text = if (requested == ImageOutputFormat.AUTO) {
+            getString(R.string.helper_image_auto_format, frameText, format.label)
+        } else {
+            getString(R.string.helper_image_format, frameText, format.label)
+        }
     }
 
     override fun onResume() {

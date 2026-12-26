@@ -10,7 +10,9 @@ import org.opencv.core.Scalar
  */
 class MotionExtractionWindowFramesFilter(
     size: Int,
-    nextConsumer: FramesConsumer
+    nextConsumer: FramesConsumer,
+    private val absolute: Boolean = false,
+    private val gain: Float = 1f
 ) : MultiFramesFilter(size, false, nextConsumer) {
 
     private val outputFrame = Mat()
@@ -35,7 +37,9 @@ class MotionExtractionWindowFramesFilter(
             outputFrame.setTo(Scalar(127.0, 127.0, 127.0))
         } else {
             // Use the wrapper function for proper error handling
-            ImageTools.generateMotionExtractionFrame(lastInWindow, firstInWindow, outputFrame)
+            ImageTools.generateMotionExtractionFrame(
+                lastInWindow, firstInWindow, outputFrame, absolute, gain
+            )
         }
         next(index, outputFrame)
     }

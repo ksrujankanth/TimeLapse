@@ -27,6 +27,56 @@ static inline float clampf(float v, float lo, float hi) {
 CleanEngine::CleanEngine() = default;
 CleanEngine::~CleanEngine() = default;
 
+void CleanEngine::resetCanvasCaches() {
+    anchorCanvas_.release();
+    anchorMask_.release();
+    canvasPrepared_ = false;
+}
+
+void CleanEngine::setCanvasTransform(const cv::Mat& affine, int outWidth, int outHeight) {
+    resetCanvasCaches();
+    if (affine.rows == 2 && affine.cols == 3 && outWidth > 0 && outHeight > 0) {
+        affine.convertTo(canvasTransform_, CV_32F);
+        canvasW_ = outWidth;
+        canvasH_ = outHeight;
+    } else {
+        canvasTransform_ = Mat::eye(2, 3, CV_32F);
+        canvasW_ = anchorRGB_.cols;
+        canvasH_ = anchorRGB_.rows;
+    }
+}
+
+std::vector<float> CleanEngine::acceptedTransforms() const {
+    std::vector<float> out;
+    out.reserve(recs_.size() * 6);
+    for (const auto& r : recs_) {
+        if (!r.accepted || r.warp.empty()) continue;
+        for (int row = 0; row < 2; row++) {
+            for (int col = 0; col < 3; col++) {
+                out.push_back(r.warp.at<float>(row, col));
+            }
+        }
+    }
+    return out;
+}
+
+void CleanEngine::ensureCanvasPrepared() {
+    if (canvasPrepared_ || anchorRGB_.empty()) return;
+    if (canvasW_ <= 0 || canvasH_ <= 0) {
+        canvasW_ = anchorRGB_.cols;
+        canvasH_ = anchorRGB_.rows;
+    }
+    if (canvasTransform_.empty()) {
+        canvasTransform_ = Mat::eye(2, 3, CV_32F);
+    }
+    warpAffine(anchorRGB_, anchorCanvas_, canvasTransform_,
+               Size(canvasW_, canvasH_), INTER_LINEAR, BORDER_CONSTANT, Scalar(0));
+    Mat ones(anchorRGB_.size(), CV_8UC1, Scalar(255));
+    warpAffine(ones, anchorMask_, canvasTransform_,
+               Size(canvasW_, canvasH_), INTER_NEAREST, BORDER_CONSTANT, Scalar(0));
+    canvasPrepared_ = true;
+}
+
 void CleanEngine::buildLut(std::vector<float>& lut) {
     lut.resize(256);
     for (int i = 0; i < 256; i++) {
@@ -81,6 +131,10 @@ bool CleanEngine::init(const Mat& anchor, int anchorIndex, int maxFrames) {
     refFrames_.clear();
     sum_.release();
     wsum_.release();
+    resetCanvasCaches();
+    canvasTransform_ = Mat::eye(2, 3, CV_32F);
+    canvasW_ = anchorRGB_.cols;
+    canvasH_ = anchorRGB_.rows;
     accepted_ = 0;
     CLEAN_LOGI("init: anchor %dx%d half %dx%d, %zu keypoints, maxFrames=%d",
                anchorRGB_.cols, anchorRGB_.rows, anchorHalfGray_.cols, anchorHalfGray_.rows,
@@ -295,28 +349,59 @@ bool CleanEngine::accumulate(const Mat& frame, int callIndex) {
     if (rgb.size() != anchorRGB_.size()) {
         resize(rgb, rgb, anchorRGB_.size(), 0, 0, INTER_AREA);
     }
+    // Compose the canvas policy (anchor -> output) with this frame's alignment
+    // (frame -> anchor). Identity canvas reproduces the historical path.
+    ensureCanvasPrepared();
+    Mat M = Mat::zeros(2, 3, CV_32F);
+    for (int row = 0; row < 2; row++) {
+        const float c0 = canvasTransform_.at<float>(row, 0);
+        const float c1 = canvasTransform_.at<float>(row, 1);
+        for (int col = 0; col < 3; col++) {
+            float v = c0 * rec.warp.at<float>(0, col) +
+                      c1 * rec.warp.at<float>(1, col);
+            if (col == 2) v += canvasTransform_.at<float>(row, 2);
+            M.at<float>(row, col) = v;
+        }
+    }
     Mat aligned;
-    warpAffine(rgb, aligned, rec.warp, anchorRGB_.size(), INTER_LINEAR, BORDER_REPLICATE);
+    warpAffine(rgb, aligned, M, Size(canvasW_, canvasH_), INTER_LINEAR,
+               BORDER_CONSTANT, Scalar(0));
+    Mat ones(rgb.size(), CV_8UC1, Scalar(255));
+    Mat validMask;
+    warpAffine(ones, validMask, M, Size(canvasW_, canvasH_), INTER_NEAREST,
+               BORDER_CONSTANT, Scalar(0));
 
     if (sum_.empty()) {
-        sum_ = Mat::zeros(anchorRGB_.size(), CV_32FC3);
-        wsum_ = Mat::zeros(anchorRGB_.size(), CV_32FC1);
+        sum_ = Mat::zeros(canvasH_, canvasW_, CV_32FC3);
+        wsum_ = Mat::zeros(canvasH_, canvasW_, CV_32FC1);
     }
 
     const float c = c_;
     for (int y = 0; y < aligned.rows; y++) {
         const uchar* p = aligned.ptr<uchar>(y);
-        const uchar* r = ref_.ptr<uchar>(y);
+        const uchar* a = anchorCanvas_.ptr<uchar>(y);
+        const uchar* am = anchorMask_.ptr<uchar>(y);
+        const uchar* vm = validMask.ptr<uchar>(y);
         Vec3f* s = sum_.ptr<Vec3f>(y);
         float* wrow = wsum_.ptr<float>(y);
         for (int x = 0; x < aligned.cols; x++) {
+            if (!vm[x]) continue;
             const int j = x * 3;
             const float l0 = lut_[p[j + 0]] * rec.gain[0];
             const float l1 = lut_[p[j + 1]] * rec.gain[1];
             const float l2 = lut_[p[j + 2]] * rec.gain[2];
-            const float r0 = lut_[r[j + 0]];
-            const float r1 = lut_[r[j + 1]];
-            const float r2 = lut_[r[j + 2]];
+            if (!am[x] || !ghostReject_) {
+                // Expanded canvas margin outside the anchor frame, or ghost
+                // rejection disabled: weight every covering frame equally.
+                s[x][0] += l0;
+                s[x][1] += l1;
+                s[x][2] += l2;
+                wrow[x] += 1.0f;
+                continue;
+            }
+            const float r0 = lut_[a[j + 0]];
+            const float r1 = lut_[a[j + 1]];
+            const float r2 = lut_[a[j + 2]];
             const float d = std::max(std::max(std::fabs(l0 - r0), std::fabs(l1 - r1)),
                                      std::fabs(l2 - r2));
             if (d < c) {
@@ -337,8 +422,9 @@ bool CleanEngine::accumulate(const Mat& frame, int callIndex) {
 }
 
 bool CleanEngine::finalize(Mat& out) {
+    ensureCanvasPrepared();
     if (sum_.empty() || wsum_.empty()) {
-        out = anchorRGB_.clone();
+        out = anchorCanvas_.empty() ? anchorRGB_.clone() : anchorCanvas_.clone();
         cvtColor(out, out, COLOR_RGB2BGR);
         return true;
     }
@@ -347,23 +433,30 @@ bool CleanEngine::finalize(Mat& out) {
     // Where fewer than half the samples agree with the anchor, fall back to the
     // anchor pixel: this is the per-pixel equivalent of MFSR's anchor layer, and
     // it keeps moving subjects sharp instead of averaging them into a blur.
+    // On an expanded canvas a pixel outside the anchor has no anchor fallback;
+    // use its available samples, or black where no frame covered it.
     const float need = 0.5f * (float)std::max(1, accumulated_);
     for (int y = 0; y < sum_.rows; y++) {
         Vec3f* s = sum_.ptr<Vec3f>(y);
         const float* w = wsum_.ptr<float>(y);
-        const uchar* a = anchorRGB_.ptr<uchar>(y);
+        const uchar* a = anchorCanvas_.ptr<uchar>(y);
+        const uchar* am = anchorMask_.ptr<uchar>(y);
         for (int x = 0; x < sum_.cols; x++) {
             if (w[x] >= need) {
                 s[x] = s[x] / w[x];
-            } else {
+            } else if (am[x]) {
                 const int j = x * 3;
                 s[x] = Vec3f(lut_[a[j + 0]], lut_[a[j + 1]], lut_[a[j + 2]]);
+            } else if (w[x] > 1e-6f) {
+                s[x] = s[x] / w[x];
+            } else {
+                s[x] = Vec3f(0.0f, 0.0f, 0.0f);
             }
         }
     }
     wsum_.release();
 
-    Mat enc(anchorRGB_.size(), CV_8UC3);
+    Mat enc(sum_.size(), CV_8UC3);
     for (int y = 0; y < enc.rows; y++) {
         const Vec3f* l = sum_.ptr<Vec3f>(y);
         uchar* o = enc.ptr<uchar>(y);
@@ -384,14 +477,18 @@ bool CleanEngine::finalize(Mat& out) {
     // physically correct but reads brighter than the gamma-space stack the
     // camera produced; without this the A/B compares two different exposures.
     {
-        Scalar mEnc = mean(enc);
-        Scalar mAnchor = mean(anchorRGB_);
-        const double e = mEnc[0] + mEnc[1] + mEnc[2];
-        const double a = mAnchor[0] + mAnchor[1] + mAnchor[2];
-        if (e > 1e-3 && a > 1e-3) {
-            const double ratio = std::min(1.15, std::max(0.85, a / e));
-            enc.convertTo(enc, -1, ratio);
-            CLEAN_LOGI("brightness normalised to anchor: %.3f", ratio);
+        if (matchBrightness_) {
+            Scalar mEnc = anchorMask_.empty() ? mean(enc) : mean(enc, anchorMask_);
+            Scalar mAnchor = anchorMask_.empty() ? mean(anchorRGB_) : mean(anchorCanvas_, anchorMask_);
+            const double e = mEnc[0] + mEnc[1] + mEnc[2];
+            const double a = mAnchor[0] + mAnchor[1] + mAnchor[2];
+            if (e > 1e-3 && a > 1e-3) {
+                const double ratio = std::min(1.15, std::max(0.85, a / e));
+                enc.convertTo(enc, -1, ratio);
+                CLEAN_LOGI("brightness normalised to anchor: %.3f", ratio);
+            }
+        } else {
+            CLEAN_LOGI("brightness normalisation disabled");
         }
     }
 
@@ -411,7 +508,7 @@ bool CleanEngine::finalize(Mat& out) {
         return (float)s[0];
     };
     const float cs = std::max(chromaSigma(planes[1]), chromaSigma(planes[2]));
-    if (cs >= 1.5f && chromaH_ > 0.0f) {
+    if (chromaDenoise_ && cs >= 1.5f && chromaH_ > 0.0f) {
         std::vector<Mat> den(3);
         den[0] = planes[0];
         for (int k = 1; k <= 2; k++) {
@@ -432,9 +529,9 @@ bool CleanEngine::finalize(Mat& out) {
     }
 
     // Mild single-scale unsharp on L* only. The robust merge is deliberately soft;
-    // without this the 1x stack looks cleaner but flatter than MFSR. Amount 0.5,
-    // radius 1.1 px: enough to restore micro-contrast, far below MFSR's 1.05.
-    {
+    // without this the 1x stack looks cleaner but flatter than MFSR. Default
+    // amount 0.5, radius 1.1 px; the Studio Detail slider scales this 0..1.
+    if (sharpAmount_ > 0.001f) {
         Mat lab;
         cvtColor(enc, lab, COLOR_RGB2Lab);
         std::vector<Mat> ch;
@@ -442,12 +539,13 @@ bool CleanEngine::finalize(Mat& out) {
         Mat Lf, blur;
         ch[0].convertTo(Lf, CV_32F);
         GaussianBlur(Lf, blur, Size(0, 0), 1.1);
-        addWeighted(Lf, 1.5, blur, -0.5, 0.0, Lf);
+        addWeighted(Lf, 1.0 + sharpAmount_, blur, -sharpAmount_, 0.0, Lf);
         cv::max(Lf, Scalar(0), Lf);
         cv::min(Lf, Scalar(255), Lf);
         Lf.convertTo(ch[0], CV_8U);
         merge(ch, lab);
         cvtColor(lab, enc, COLOR_Lab2RGB);
+        CLEAN_LOGI("detail unsharp amount %.2f", sharpAmount_);
     }
 
     cvtColor(enc, out, COLOR_RGB2BGR);

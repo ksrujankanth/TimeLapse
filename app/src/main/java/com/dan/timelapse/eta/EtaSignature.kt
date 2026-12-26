@@ -24,12 +24,13 @@ enum class EtaKind {
  * stable schema: adding is fine, renaming resets the history for that phase.
  */
 enum class EtaPhase {
-    /** Decode / probe the input before any real work. */
+    /** Decode / probe the input before any real work. Units are files. */
     LOAD,
     /**
      * Reading image HEADERS only (`inJustDecodeBounds`) to learn the baseline
-     * resolution. Measured at ~1 ms per file, 20-30x cheaper than a full decode,
-     * so it cannot share [LOAD]'s prior: that made a 0.1 s probe claim "~5s left".
+     * resolution, plus the short full-decode baseline verify. Measured at ~1 ms
+     * per header, 20-30x cheaper than a full decode, so it cannot share [LOAD]'s
+     * prior: that made a 0.1 s probe claim "~5s left".
      */
     PROBE,
     /** MFSR proxy pre-scan (sharpness / exposure / similarity). */

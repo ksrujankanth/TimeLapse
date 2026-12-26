@@ -35,8 +35,8 @@ class CleanStackProcessor(
     private val anchorIndex: Int,
     private val maxFrames: Int = 16
 ) {
-    private companion object {
-        const val TAG = "CleanStack"
+    companion object {
+        private const val TAG = "CleanStack"
         const val MIN_FRAMES = 8
         const val MAX_FRAMES = 30
         const val PREVIEW_MAX_DIM = 2048
@@ -53,6 +53,20 @@ class CleanStackProcessor(
      */
     var outputTransform: MainViewModel.TransformState? = null
 
+    /** Canvas policy from the Transform tab (unified for built-in alignment effects). */
+    var canvasMode: com.dan.timelapse.stabilization.StabilizationCanvasMode =
+        com.dan.timelapse.stabilization.StabilizationCanvasMode.CROP_TO_FILL
+    var cropOverflow: com.dan.timelapse.stabilization.StabilizationCropOverflow =
+        com.dan.timelapse.stabilization.StabilizationCropOverflow.EXPAND_CANVAS
+    var maxCropZoom: Double =
+        com.dan.timelapse.stabilization.DEFAULT_CROP_ZOOM.toDouble()
+
+    /** Per-effect controls from the Studio tray (defaults = tuned configuration). */
+    var ghostReject: Boolean = true
+    var matchBrightness: Boolean = true
+    var detailAmount: Float = 0.5f
+    var chromaDenoise: Boolean = true
+
     fun process(
         outputFile: File,
         format: ImageOutputFormat = ImageOutputFormat.JPEG
@@ -60,13 +74,9 @@ class CleanStackProcessor(
         failureMessage = null
         writtenOutputFile = null
 
-        if (framesInput is VideoFramesInput) {
-            failureMessage = "Clean Stack works on photos, not video."
-            return false
-        }
         val total = framesInput.size
-        if (total < 2) {
-            failureMessage = "Clean Stack needs at least 2 photos."
+        if (total < MIN_FRAMES) {
+            failureMessage = "Clean Stack needs at least $MIN_FRAMES frames."
             return false
         }
 
@@ -76,8 +86,9 @@ class CleanStackProcessor(
         if (start + count > total) start = (total - count).coerceAtLeast(0)
         val indices = (start until start + count).toList()
 
-        val anchor = framesInput.getFrame(anchorIndex)
+        val anchor = readRgbFrame(anchorIndex)
         if (anchor == null || anchor.empty()) {
+            anchor?.release()
             failureMessage = "Could not decode the anchor frame."
             return false
         }
@@ -90,8 +101,13 @@ class CleanStackProcessor(
                 failureMessage = "Could not create the Clean engine."
                 return false
             }
+            CleanNative.setOptions(
+                engine, ghostReject, matchBrightness, detailAmount, chromaDenoise
+            )
             Log.i(TAG, "start: ${framesInput.width}x${framesInput.height}, " +
-                    "anchor=$anchorIndex, frames=${indices.size}, format=$format")
+                    "anchor=$anchorIndex, frames=${indices.size}, format=$format, " +
+                    "ghostReject=$ghostReject matchBrightness=$matchBrightness " +
+                    "detail=$detailAmount chroma=$chromaDenoise")
 
             // Pass 1: align + photometry.
             val calls = ArrayList<Pair<Int, Int>>(indices.size)
@@ -101,8 +117,9 @@ class CleanStackProcessor(
                     failureMessage = "Cancelled"
                     return false
                 }
-                val frame = framesInput.getFrame(idx)
+                val frame = readRgbFrame(idx)
                 if (frame == null || frame.empty()) {
+                    frame?.release()
                     Log.w(TAG, "skip undecodable frame $idx")
                 } else {
                     try {
@@ -129,14 +146,59 @@ class CleanStackProcessor(
                 return false
             }
 
+            // Apply the Transform-tab canvas policy to the engine's alignment
+            // transforms. The shared solver keeps Crop to fill / Fixed frame /
+            // Expand canvas semantics identical to video stabilization.
+            val rawTransforms = CleanNative.getAcceptedTransforms(engine)
+            val transforms = ArrayList<com.dan.timelapse.stabilization.Affine>(
+                rawTransforms.size / 6
+            )
+            var ti = 0
+            while (ti + 5 < rawTransforms.size) {
+                transforms.add(
+                    com.dan.timelapse.stabilization.Affine(
+                        rawTransforms[ti].toDouble(), rawTransforms[ti + 1].toDouble(),
+                        rawTransforms[ti + 2].toDouble(), rawTransforms[ti + 3].toDouble(),
+                        rawTransforms[ti + 4].toDouble(), rawTransforms[ti + 5].toDouble()
+                    )
+                )
+                ti += 6
+            }
+            val canvasPlan = com.dan.timelapse.stabilization.StackCanvasMath.plan(
+                width = anchor.cols(),
+                height = anchor.rows(),
+                transforms = transforms,
+                mode = canvasMode,
+                maxCropZoom = maxCropZoom,
+                cropOverflow = cropOverflow
+            )
+            val canvasSet = CleanNative.setCanvasTransform(
+                engine,
+                com.dan.timelapse.stabilization.StackCanvasMath.rowMajor(
+                    canvasPlan.canvasTransform
+                ),
+                canvasPlan.outputWidth,
+                canvasPlan.outputHeight
+            )
+            Log.i(
+                TAG,
+                "canvas: mode=$canvasMode ${canvasPlan.outputWidth}x${canvasPlan.outputHeight} " +
+                    "expanded=${canvasPlan.expanded} scaledDown=${canvasPlan.scaledDown} " +
+                    "zoom=${"%.3f".format(canvasPlan.zoom)} " +
+                    "required=${"%.3f".format(canvasPlan.requiredZoom)} set=$canvasSet"
+            )
+
             // Pass 2: merge.
             for ((k, call) in calls.withIndex()) {
                 if (cancelCheck?.invoke() == true) {
                     failureMessage = "Cancelled"
                     return false
                 }
-                val frame = framesInput.getFrame(call.first)
-                if (frame == null || frame.empty()) continue
+                val frame = readRgbFrame(call.first)
+                if (frame == null || frame.empty()) {
+                    frame?.release()
+                    continue
+                }
                 try {
                     CleanNative.accumulateFrame(engine, frame.nativeObj, call.second)
                 } finally {
@@ -196,6 +258,31 @@ class CleanStackProcessor(
             anchor.release()
             if (engine != 0L) CleanNative.destroyEngine(engine)
         }
+    }
+
+    /**
+     * Decode one frame in the app's RGB order. Photo/folder inputs already return
+     * RGB; OpenCV's VideoCapture returns BGR, so video input is converted once here.
+     */
+    private fun readRgbFrame(index: Int): Mat? {
+        val frame = framesInput.getFrame(index) ?: return null
+        if (framesInput !is VideoFramesInput) return frame
+        val rgb = Mat()
+        try {
+            Imgproc.cvtColor(frame, rgb, Imgproc.COLOR_BGR2RGB)
+        } catch (e: Exception) {
+            Log.w(TAG, "BGR->RGB conversion failed for frame $index", e)
+            rgb.release()
+            frame.release()
+            return null
+        } finally {
+            frame.release()
+        }
+        if (rgb.empty()) {
+            rgb.release()
+            return null
+        }
+        return rgb
     }
 
     /**

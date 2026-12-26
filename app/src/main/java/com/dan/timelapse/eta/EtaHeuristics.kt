@@ -66,7 +66,9 @@ object EtaHeuristics {
         // Load units are items (files).
         EtaPhase.LOAD -> 30.0
         // Header-only probe: measured ~1 ms per file on a Pixel 8 Pro, ~2 on a
-        // Moto X Play. The device factor covers the difference.
+        // Moto X Play. The device factor covers the difference. The baseline
+        // verify that follows (a few full decodes) shares this phase's units, but
+        // only ~10 of them, so it stays a small part of the phase.
         EtaPhase.PROBE -> 1.5
         // Units are 1 job: the setup is proportional to the job, not to frames.
         EtaPhase.OVERHEAD -> 800.0

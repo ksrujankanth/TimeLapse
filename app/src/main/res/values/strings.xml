@@ -45,7 +45,39 @@
     <string name="stabilize">Stabilize</string>
     <string name="stabilize_on">Stabilize · On</string>
     <string name="stabilize_off">Stabilize · Off</string>
-    <string name="smoothing_value">Smoothing: %1$d</string>
+    <string name="smoothing_value">Smoothing: %1$s s</string>
+    <string name="alignment_built_in">Alignment is built into this effect.</string>
+    <string name="stabilization_status_pending">Stabilization analysis runs on the next apply.</string>
+    <string name="section_track_target">Track target</string>
+    <string name="track_target_auto">Auto</string>
+    <string name="track_target_scene">Handheld / scene</string>
+    <string name="track_target_stars">Stars</string>
+    <string name="track_target_mask">Mask</string>
+    <string name="track_target_helper">Stars forces star tracking even on bright frames or with a horizon.</string>
+    <string name="track_outside_mask">Track outside mask</string>
+    <string name="section_motion_mode">Motion</string>
+    <string name="motion_smooth">Smooth</string>
+    <string name="motion_lock">Lock</string>
+    <string name="section_reference_frame">Reference frame</string>
+    <string name="reference_first">First</string>
+    <string name="reference_middle">Middle</string>
+    <string name="reference_picked">Picked</string>
+    <string name="roll_stabilization">Roll stabilization</string>
+    <string name="roll_helper">Off corrects translation only and keeps horizons level.</string>
+    <string name="section_smoothing">Smoothing</string>
+    <string name="smoothing_light">Light</string>
+    <string name="smoothing_balanced">Balanced</string>
+    <string name="smoothing_heavy">Heavy</string>
+    <string name="section_canvas_policy">Canvas</string>
+    <string name="canvas_crop_to_fill">Crop to fill</string>
+    <string name="canvas_fixed_frame">Fixed frame (show borders)</string>
+    <string name="canvas_expand">Expand canvas (Panorama)</string>
+    <string name="canvas_helper">Crop to fill keeps the original size; Fixed frame shows black edges; Expand canvas grows to include the full scene.</string>
+    <string name="max_crop_value">Max crop: %1$d%%</string>
+    <string name="max_crop_default">Max crop: 10%</string>
+    <string name="overflow_label">If crop is exceeded</string>
+    <string name="overflow_reduce">Reduce to fit</string>
+    <string name="overflow_expand">Expand canvas</string>
     <string name="mask_mode_zoom">Zoom</string>
     <string name="mask_mode_draw">Draw</string>
     <string name="mask_mode_erase">Erase</string>
@@ -53,23 +85,13 @@
     <string name="mask_options">Mask options</string>
     <string name="mask_auto_play_hint">Play the source while you draw.</string>
     <string name="mask_menu_auto_play">Auto-play</string>
-    <string name="mask_menu_stabilization_mode">Stabilization mode</string>
-    <string name="mask_menu_lock">Lock to first frame</string>
-    <string name="mask_menu_smooth">Smooth motion (keep pans)</string>
-    <string name="mask_menu_smoothing">Smoothing</string>
-    <string name="mask_menu_light">Light</string>
-    <string name="mask_menu_medium">Medium</string>
-    <string name="mask_menu_strong">Strong</string>
-    <string name="mask_menu_max_crop">Max crop</string>
-    <string name="mask_menu_crop_none">None (may show edges)</string>
-    <string name="mask_menu_crop_5" formatted="false">5%</string>
-    <string name="mask_menu_crop_10" formatted="false">10%</string>
     <string name="mask_menu_undo">Undo</string>
     <string name="mask_menu_redo">Redo</string>
     <string name="mask_menu_erase_all">Erase entire mask</string>
     <string name="mask_menu_fill_all">Fill entire mask</string>
     <string name="mask_menu_invert">Invert mask</string>
     <string name="rotate">Rotate</string>
+    <string name="rotate_value">Rotate %1$d°</string>
     <string name="aspect_ratio">Ratio</string>
 
     <!-- Section headers -->
@@ -98,16 +120,62 @@
     <string name="reencoding_h265">Re-encoding with H.265…</string>
     <string name="reencoding_h264">Re-encoding with H.264…</string>
     <string name="rerendering_at">Re-rendering at %1$s…</string>
-    <string name="effect_default">None</string>
-    <string name="effect_default_description">No effect applied.</string>
+    <string name="effect_default">Light Trails</string>
+    <string name="effect_default_description">Star-trail effect; keeps the brightest pixels.</string>
     <string name="helper_no_effect">Standard video: applies your crop, rotation, and stabilization.</string>
     <string name="intensity_value_default">10 frames</string>
     <string name="helper_stacking_short">How many source frames are merged into one output frame.</string>
     <string name="speed_summary_default">1x speed</string>
-    <string name="smoothing_default">Smoothing: 60</string>
-    <string name="intensity_locked">Locked for Super Resolution</string>
-    <string name="speed_summary">%1$dx speed · skips %2$d frames</string>
-    <string name="speed_not_used">Not used by Super Resolution</string>
+    <string name="smoothing_default">Smoothing: 0.50 s</string>
+    <string name="intensity_sr_note">Combines frames into one sharper, higher-resolution still image using every frame automatically.</string>
+    <string name="intensity_star_note">RAW frames are stacked when the selection has any; JPEGs or video otherwise. Save as TIFF to keep 16-bit detail.</string>
+    <string name="star_runs_auto">Runs: auto</string>
+    <string name="star_runs_title">Star Stack runs</string>
+    <string name="star_runs_none">No continuous star runs found.</string>
+    <string name="star_runs_scanning">Scanning session…</string>
+    <string name="intensity_no_window_note">This effect accumulates every frame, so there is no frame window to set.</string>
+    <string name="helper_endless">Each output includes every frame so far, instead of only the last few.</string>
+    <string name="helper_intensity_transition">How many blended frames are created between each pair of photos.</string>
+    <string name="helper_intensity_clean">Maximum aligned frames to merge. At least 8 are used.</string>
+    <string name="section_clean_controls">Clean Stack controls</string>
+    <string name="clean_ghost_reject">Reject moving subjects (ghost removal)</string>
+    <string name="clean_match_brightness">Match anchor brightness</string>
+    <string name="clean_chroma_denoise">Reduce colour noise</string>
+    <string name="clean_detail_default">Detail: 50%</string>
+    <string name="clean_detail_value">Detail: %1$d%%</string>
+    <string name="section_star_controls">Star Stack stages</string>
+    <string name="star_hot_pixels">Repair hot pixels</string>
+    <string name="star_skyglow">Remove skyglow</string>
+    <string name="star_chroma_denoise">Reduce colour noise</string>
+    <string name="sr_detail_enhance">Enhance detail (adaptive sharpening)</string>
+    <string name="section_motion_controls">Motion Extract controls</string>
+    <string name="motion_absolute">Absolute difference (black background)</string>
+    <string name="motion_align_frames">Align frames before diff</string>
+    <string name="helper_motion_align">Locks camera motion to the first frame so only scene motion is extracted.</string>
+    <string name="motion_gain_default">Amplification: 1×</string>
+    <string name="motion_gain_value">Amplification: %1$d×</string>
+    <string name="section_light_trails_controls">Light Trails alignment</string>
+    <string name="light_trails_align_off">Off</string>
+    <string name="light_trails_align_scene">Scene</string>
+    <string name="light_trails_align_stars">Stars</string>
+    <string name="helper_light_trails_align">Align frames before stacking: Scene steadies the landscape; Stars steadies the stars while the sky moves.</string>
+    <string name="section_hdr_controls">HDR alignment</string>
+    <string name="hdr_align_bracket">Align bracket frames</string>
+    <string name="helper_intensity_star">Maximum frames to stack.</string>
+    <string name="section_resolution">Resolution</string>
+    <string name="sr_scale_value_max">4x</string>
+    <string name="sr_scale_value">%1$dx</string>
+    <string name="sr_scale_value_1x">1x · no enlargement</string>
+    <string name="section_sky_brightness">Sky brightness</string>
+    <string name="star_sky_value_default">Sky 14/255</string>
+    <string name="star_sky_value">Sky %1$d/255</string>
+    <string name="helper_sr_scale">The largest scale this device, the frame count and the 64 MP limit can support is used, so the result may be smaller. 1x still fuses every frame for less noise and more real detail at native size.</string>
+    <string name="helper_star_sky">How bright the sky background is stretched to. Lower keeps it black and hides faint nebulosity; higher reveals more of it, and more noise, without clipping the stars.</string>
+    <string name="effect_needs_frames">%1$s needs at least %2$d frames.</string>
+    <plurals name="speed_summary">
+        <item quantity="one">%1$dx speed · skips %2$d frame</item>
+        <item quantity="other">%1$dx speed · skips %2$d frames</item>
+    </plurals>
     <string name="render_options">Render options</string>
     <string name="rendering">Rendering</string>
     <string name="rendering_starting">Starting…</string>
@@ -125,8 +193,9 @@
     <string name="input_speed_default">Input speed: 1x</string>
     <string name="input_speed_value">Input speed: %1$dx</string>
     <string name="input_speed_hint">High speed uses fewer frames in the render.</string>
-    <string name="input_speed_locked">Input speed: not used by Super Resolution</string>
-    <string name="input_speed_locked_hint">Super Resolution needs every frame.</string>
+    <string name="input_speed_locked">Input speed: not used by this effect</string>
+    <string name="input_speed_locked_hint">This effect needs every frame.</string>
+    <string name="input_speed_ignored">%1$s does not use input speed (%2$dx is ignored).</string>
     <string name="preview_fps_default">Preview: 30 fps</string>
     <string name="preview_fps_value">Preview: %1$d fps</string>
     <string name="preview_fps_hint">Also sets the playback speed of the output.</string>
@@ -158,11 +227,18 @@
     <string name="blend_weight_label">Blend weight: 50%%</string>
     <string name="blend_weight_value">Blend weight: %1$d%%</string>
     <string name="hold_to_preview">Hold to preview original</string>
-    <string name="format_auto">Auto (DNG for RAW)</string>
-    <string name="format_dng">DNG (linear RGB)</string>
+    <string name="format_auto">Auto (recommended)</string>
+    <string name="format_dng">DNG (Linear RGB)</string>
     <string name="format_tiff">TIFF (16-bit)</string>
     <string name="format_png">PNG</string>
     <string name="format_jpeg">JPEG</string>
+    <string name="format_more">More formats (DNG, TIFF)</string>
+    <string name="format_helper_auto">Auto saves %1$s for this selection.</string>
+    <string name="format_helper_selected">%1$s selected.</string>
+    <string name="format_helper_16bit">TIFF, PNG and DNG can store 16-bit results; JPEG is always 8-bit, and ordinary 8-bit sources only carry 8-bit detail.</string>
+    <string name="format_helper_light_trails">16-bit Light Trails applies only to an Endless still from RAW or 16-bit photos. Video and windowed Light Trails stay 8-bit.</string>
+    <string name="helper_image_auto_format">%1$s · Auto: %2$s</string>
+    <string name="helper_image_format">%1$s · %2$s</string>
 
     <!-- Helper texts -->
     <string name="helper_stacking">Average stacking — skipping every Nth frame</string>
@@ -173,8 +249,8 @@
     <string name="helper_speed">at %dx speed</string>
     <string name="helper_image_frame">Frame %1$d selected</string>
     <string name="helper_resolution">%1$s at %2$d fps</string>
-    <string name="helper_stabilize">Removes hand shake and jitter for a perfectly smooth timelapse.</string>
-    <string name="helper_smoothing">Higher values allow a wider, slower correction.</string>
+    <string name="helper_stabilize">Removes hand shake, or locks stars and scenes to a reference frame.</string>
+    <string name="helper_smoothing">Output-time smoothing removes handheld jitter while keeping pans. Higher values are smoother.</string>
     <string name="helper_intensity">How many frames are blended into each output frame.</string>
     <string name="helper_trim_range">Pick the portion of the clip to render.</string>
 
@@ -204,6 +280,7 @@
     <string name="current_frame">Current frame</string>
     <string name="finish_video_helper_text">Save the entire edited timelapse video to your gallery.</string>
     <string name="finish_video_not_ready">Apply an effect in the Effects tab to create a video you can share.</string>
+    <string name="finish_video_stale">Settings changed. Apply the effect again to render this video.</string>
     <string name="finish_video_mfsr">Super Resolution creates a still image, not a video.</string>
 
     <!-- Export all frames (Finish tab, processed output) -->
@@ -217,6 +294,7 @@
     <string name="export_frames_warning">Every frame is rendered at full resolution with the current effect, Transform and stabilization, then saved into a NEW folder under Pictures/TimeLapse. This can take a long time.</string>
     <string name="export_frames_start">Export frames</string>
     <string name="export_frames_busy">Wait for the current render to finish.</string>
+    <string name="export_frames_still_effect">Export all frames is for video effects, not single-image effects.</string>
     <string name="export_frames_progress_title">Exporting frames</string>
     <plurals name="export_frames_progress_message">
         <item quantity="one">%1$d frame</item>
@@ -256,32 +334,34 @@
     <string-array name="effect_names">
         <item>None</item>
         <item>Average</item>
-        <item>Motion Blur</item>
-        <item>Lighten Average</item>
+        <item>Median (Cleanest)</item>
+        <item>Darken (Noise Clean)</item>
         <item>Light Trails</item>
         <item>Sum (Long Exposure)</item>
+        <item>Motion Blur</item>
+        <item>Lighten Average</item>
+        <item>Motion Extract</item>
         <item>HDR</item>
         <item>Transition</item>
-        <item>Darken (Noise Clean)</item>
-        <item>Motion Extract</item>
-        <item>Median (Cleanest)</item>
         <item>Clean Stack</item>
+        <item>Star Stack</item>
         <item>Super Resolution</item>
     </string-array>
 
     <string-array name="effect_descriptions">
         <item>No effect applied.</item>
         <item>Standard smooth stacking for noise reduction.</item>
-        <item>Blurs movement by prioritizing recent frames.</item>
-        <item>Emphasizes light changes over time.</item>
+        <item>Best for removing people/moving objects from a video.</item>
+        <item>Removes flicker and passing lights by keeping the darkest pixels.</item>
         <item>Star-trail effect; keeps the brightest pixels.</item>
-        <item>Simulates a physical long-exposure camera.</item>
-        <item>Enhances dynamic range across the stack.</item>
-        <item>Creates a smooth morph between time points.</item>
-        <item>Removes flickering by keeping darkest pixels.</item>
+        <item>Adds the frames together, so bright areas clip into a long-exposure look.</item>
+        <item>Averages the stack with smoothly decaying weights toward recent frames, so movement leaves a soft fading trail.</item>
+        <item>Averages the stack by brightness rather than equally, so moving lights stay bright without a hard trail.</item>
         <item>Isolates only what moved in the scene.</item>
-        <item>Best for removing people/moving objects.</item>
-        <item>8 to 30 aligned frames merged at 1x: less noise, clean colour, no upscale.</item>
+        <item>Merges a bracket of different exposures into one frame. Needs the brightness to vary across the stack.</item>
+        <item>Creates a smooth morph between time points.</item>
+        <item>Aligns and merges 8 to 30 frames into one clean still: less noise, true colour, no upscale.</item>
+        <item>Deep-sky star stack from RAW, JPEG or video frames: aligns the constellations, removes hot pixels and skyglow, then stretches to a dark neutral sky.</item>
         <item>Multi-frame super resolution from a selected anchor frame.</item>
     </string-array>
 </resources>

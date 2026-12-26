@@ -5,7 +5,10 @@ import android.provider.DocumentsContract
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
 import com.dan.timelapse.MainViewModel
+import com.dan.timelapse.eta.EtaSpecs
 import com.dan.timelapse.raw.RawDecoder
+import com.dan.timelapse.utils.DecodeScale
+import com.dan.timelapse.utils.HardwareUtils
 import com.dan.timelapse.utils.UriFile
 import org.opencv.android.Utils
 import org.opencv.core.CvType
@@ -52,6 +55,20 @@ class ImagesFramesInput(
          */
         private const val MAX_CONSECUTIVE_DECODE_FAILURES = 8
 
+        /**
+         * Pixel budgets for display-only preview decodes.
+         *
+         * The preview keeps three pooled ARGB bitmaps at the decoded size. Decoding
+         * a 21.4 MP frame at full resolution made that pool alone 257 MB, plus a
+         * ~171 MB transient per decode (Bitmap + RGBA Mat), and on a 1.9 GB device
+         * every decode then failed with "Failed to allocate 85675008 bytes" — the
+         * render aborted with "the render produced 0 frame(s)". The screen area for
+         * a 4:3 frame on a 1080p display is ~0.9 MP, so a low-end budget still has
+         * more pixels than the canvas.
+         */
+        private const val PREVIEW_MAX_PIXELS = 12_000_000L
+        private const val PREVIEW_MAX_PIXELS_LOW_END = 4_000_000L
+
         suspend fun fromFolder(
             folderUriFile: UriFile, 
             model: MainViewModel, 
@@ -69,10 +86,18 @@ class ImagesFramesInput(
             if (cancelCheck?.invoke() == true) throw CancellationException("Folder scan cancelled")
 
             onProgress(0, allFiles.size, "Filtering images...")
+            // Cap the UI update rate at ~200 per pass while keeping the step small
+            // enough (0.5% on a 1500-file folder) that the bar looks continuous.
+            val filterStride = maxOf(1, allFiles.size / 200)
             // Extract, filter for images. Prefer EXIF DateTimeOriginal, fall back to file lastModified.
             // This ensures images captured on a real camera are sorted by capture time even if
             // lastModified has been rewritten by a file transfer or backup tool.
-            val imageFiles = mutableListOf<Triple<DocumentFile, Long, String>>()
+            //
+            // The UriFile is built HERE, from the same name/mime read that decides whether
+            // the entry is an image. The old path did a second "Preparing URIs" pass that
+            // re-queried df.name and df.type for every file, and read df.name a third time
+            // for the sort tie-break.
+            val imageFiles = mutableListOf<Triple<UriFile, Long, String>>()
 
             // Reading EXIF means opening every file over SAF. On a 1500-file folder that
             // took minutes (observed: >3 min and still filtering on a Pixel 4a), which
@@ -86,44 +111,83 @@ class ImagesFramesInput(
 
             allFiles.forEachIndexed { index, df ->
                 if (cancelCheck?.invoke() == true) throw CancellationException("Folder scan cancelled")
-                if (index % 20 == 0) {
-                    onProgress(index, allFiles.size, "Filtering ($index/${allFiles.size})...")
+                // Report often enough that the bar moves smoothly. The old 20-item
+                // step was a 20% jump on a 100-file folder.
+                if (index % filterStride == 0 || index == allFiles.size - 1) {
+                    onProgress(index, allFiles.size, "Filtering (${index + 1}/${allFiles.size})...")
+                }
+                if (index % 16 == 0) {
                     yield()
                 }
-                val lowerName = df.name?.lowercase(Locale.US) ?: ""
-                val isImage = df.type?.startsWith("image/") == true ||
-                    RawDecoder.isRawName(lowerName) ||
-                    lowerName.endsWith(".tif") || lowerName.endsWith(".tiff") ||
-                    lowerName.endsWith(".png") || lowerName.endsWith(".jpg") ||
-                    lowerName.endsWith(".jpeg")
-                if (df.isFile && isImage) {
-                    val sortKey = if (!probeExif) {
-                        df.lastModified()
-                    } else try {
-                        context.contentResolver.openInputStream(df.uri)?.use { stream ->
-                            val exif = androidx.exifinterface.media.ExifInterface(stream)
-                            val dt = exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME_ORIGINAL)
-                                ?: exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME)
-                            if (!dt.isNullOrEmpty()) {
-                                try {
-                                    val f = java.text.SimpleDateFormat("yyyy:MM:dd HH:mm:ss", java.util.Locale.US)
-                                    f.parse(dt)?.time ?: df.lastModified()
-                                } catch (_: Exception) {
-                                    df.lastModified()
-                                }
-                            } else {
-                                df.lastModified()
-                            }
-                        } ?: df.lastModified()
-                    } catch (_: Exception) {
-                        df.lastModified()
+                // One name read and one mime read per entry. DocumentFile accessors are
+                // content-resolver queries, not cached fields.
+                val name = df.name ?: ""
+                val mime = df.type
+                val lowerName = name.lowercase(Locale.US)
+                val isDirectory = mime == DocumentsContract.Document.MIME_TYPE_DIR
+                val isImage = !isDirectory && (
+                    mime?.startsWith("image/") == true ||
+                        RawDecoder.isRawName(lowerName) ||
+                        lowerName.endsWith(".tif") || lowerName.endsWith(".tiff") ||
+                        lowerName.endsWith(".png") || lowerName.endsWith(".jpg") ||
+                        lowerName.endsWith(".jpeg")
+                    )
+                if (isImage) {
+                    val documentId = try {
+                        DocumentsContract.getDocumentId(df.uri)
+                    } catch (e: Exception) {
+                        null
                     }
-                    imageFiles.add(Triple(df, sortKey, df.name ?: ""))
+                    // A provider that reports an image name but no document id cannot be
+                    // opened later, so skip it rather than adding a dead entry.
+                    if (documentId != null) {
+                        var fileDate = -1L
+                        fun lastModifiedOnce(): Long {
+                            if (fileDate < 0L) {
+                                fileDate = try { df.lastModified() } catch (e: Exception) { 0L }
+                            }
+                            return fileDate
+                        }
+                        val sortKey = if (!probeExif) {
+                            lastModifiedOnce()
+                        } else try {
+                            context.contentResolver.openInputStream(df.uri)?.use { stream ->
+                                val exif = androidx.exifinterface.media.ExifInterface(stream)
+                                val dt = exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME_ORIGINAL)
+                                    ?: exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME)
+                                if (!dt.isNullOrEmpty()) {
+                                    try {
+                                        val f = java.text.SimpleDateFormat("yyyy:MM:dd HH:mm:ss", java.util.Locale.US)
+                                        f.parse(dt)?.time ?: lastModifiedOnce()
+                                    } catch (_: Exception) {
+                                        lastModifiedOnce()
+                                    }
+                                } else {
+                                    lastModifiedOnce()
+                                }
+                            } ?: lastModifiedOnce()
+                        } catch (_: Exception) {
+                            lastModifiedOnce()
+                        }
+                        imageFiles.add(
+                            Triple(
+                                UriFile(
+                                    context = context,
+                                    uri = df.uri,
+                                    name = name.ifEmpty { "image_$index" },
+                                    mime = mime ?: "image/jpeg",
+                                    documentId = documentId
+                                ),
+                                sortKey,
+                                name
+                            )
+                        )
+                    }
                 }
             }
             
             val sortedFiles = imageFiles.sortedWith(
-                compareBy<Triple<DocumentFile, Long, String>> { it.second }
+                compareBy<Triple<UriFile, Long, String>> { it.second }
                     // lastModified is the copy time for a transferred folder, and equal
                     // keys fall back to provider order (not name order). Name order is
                     // capture order for camera output, so use it as the tie-break.
@@ -160,43 +224,20 @@ class ImagesFramesInput(
                 throw FileNotFoundException("No images found in folder: ${folderUriFile.uri}")
             }
             yield()
-            
-            val total = sortedFiles.size
-            val uriFiles = mutableListOf<UriFile>()
-            
-            for (i in sortedFiles.indices) {
-                if (cancelCheck?.invoke() == true) throw CancellationException("Folder scan cancelled")
-                if (i % 200 == 0) {
-                    onProgress(i, total, "Preparing URIs ($i/$total)...")
-                    yield()
-                }
-                // Build the UriFile from the DocumentFile we already have. The old path
-                // ran a content query per file, which on a 1500-file folder added
-                // hundreds of round trips before the folder could open.
-                val df = sortedFiles[i]
-                val documentId = try {
-                    DocumentsContract.getDocumentId(df.uri)
-                } catch (e: Exception) {
-                    continue
-                }
-                uriFiles.add(
-                    UriFile(
-                        context = context,
-                        uri = df.uri,
-                        name = df.name ?: "image_$i",
-                        mime = df.type ?: "image/jpeg",
-                        documentId = documentId
-                    )
-                )
-            }
-            
-             if (uriFiles.isEmpty()) {
-                throw Exception("No valid images found in folder")
-            }
-            
+
             // Keep the tree URI: it is the only URI with a persistable grant, so it is
             // what the session must store for a folder to be restorable.
-            return ImagesFramesInput(uriFiles, model, treeUri = folderUriFile.uri, cancelCheck = cancelCheck)
+            //
+            // Forward onProgress: without it the constructor's probe/verify passes
+            // were invisible and the dialog sat at the end of the scan for however
+            // long the probe took.
+            return ImagesFramesInput(
+                sortedFiles,
+                model,
+                onProgress = onProgress,
+                treeUri = folderUriFile.uri,
+                cancelCheck = cancelCheck
+            )
          }
      }
 
@@ -211,6 +252,11 @@ class ImagesFramesInput(
     /** True when at least one frame is a camera RAW container (DNG/CR2/NEF/ARW/...). */
     val hasRawFrames: Boolean get() = uris.any { RawDecoder.isRawName(it.name) }
 
+    override fun isRawFrame(index: Int): Boolean =
+        index in uris.indices && RawDecoder.isRawName(uris[index].name)
+
+    override val rawFrameCount: Int get() = uris.count { RawDecoder.isRawName(it.name) }
+
     /**
      * Every child URI of a MULTI-SELECT sequence.
      *
@@ -223,22 +269,91 @@ class ImagesFramesInput(
         get() = if (treeUri != null) emptyList() else uris.map { it.uri }
 
     /**
-     * 16-bit fusion source for MFSR only.
+     * 16-bit source for MFSR fusion and the 16-bit Light Trails still stack.
      *
      * Returns CV_16U RGB when the file is genuinely 16-bit and already matches the
      * sequence baseline geometry. Mixed sizes fall back to the 8-bit [getFrame] path:
      * the engine's anchor/gate geometry must not differ between the two passes.
+     *
+     * [fixedExposure] is forwarded to LibRaw so the Light Trails stack can develop
+     * every RAW on one exposure scale; MFSR keeps the default (auto-bright).
      */
     @Synchronized
-    override fun getFrame16(index: Int): Mat? {
+    override fun getFrame16(index: Int, fixedExposure: Boolean): Mat? {
         if (index < 0 || index >= uris.size) return null
-        val mat = decodeWideDepthFrame(uris[index], keepDepth = true) ?: return null
+        val mat = decodeWideDepthFrame(
+            uris[index],
+            keepDepth = true,
+            fixedExposure = fixedExposure
+        ) ?: return null
         if (mat.depth() != CvType.CV_16U || mat.channels() != 3 ||
             mat.cols() != baselineWidth || mat.rows() != baselineHeight) {
             mat.release()
             return null
         }
         return mat
+    }
+
+    /**
+     * Linear float RGB for the deep-sky star stack.
+     *
+     * RAW is decoded by LibRaw with gamma (1,1) and no auto-bright, so the values
+     * are proportional to sensor exposure. TIFF/PNG/JPEG are display-encoded and
+     * go through the inverse sRGB curve. Frames whose decoded geometry does not
+     * match the sequence baseline are refused rather than silently resampled.
+     */
+    @Synchronized
+    override fun getLinearFrame(index: Int): Mat? {
+        if (index < 0 || index >= uris.size) return null
+        val uriFile = uris[index]
+        return try {
+            if (RawDecoder.isRawName(uriFile.name)) {
+                val raw16 = decodeWideDepthFrame(
+                    uriFile,
+                    keepDepth = true,
+                    fixedExposure = true,
+                    linear = true
+                ) ?: return null
+                try {
+                    if (raw16.cols() != baselineWidth || raw16.rows() != baselineHeight) {
+                        Log.w(TAG, "RAW ${uriFile.name} geometry ${raw16.cols()}x${raw16.rows()} " +
+                            "!= baseline ${baselineWidth}x$baselineHeight")
+                        null
+                    } else {
+                        val linear = Mat()
+                        raw16.convertTo(linear, CvType.CV_32FC3, 1.0 / 65535.0)
+                        linear
+                    }
+                } finally {
+                    raw16.release()
+                }
+            } else {
+                val wide = decodeWideDepthFrame(uriFile, keepDepth = true)
+                if (wide != null) {
+                    try {
+                        if (wide.cols() != baselineWidth || wide.rows() != baselineHeight) {
+                            Log.w(TAG, "${uriFile.name} geometry ${wide.cols()}x${wide.rows()} " +
+                                "!= baseline ${baselineWidth}x$baselineHeight")
+                            null
+                        } else {
+                            com.dan.timelapse.deepsky.SrgbLinear.toLinear(wide)
+                        }
+                    } finally {
+                        wide.release()
+                    }
+                } else {
+                    val eight = getFrame(index) ?: return null
+                    try {
+                        com.dan.timelapse.deepsky.SrgbLinear.toLinear(eight)
+                    } finally {
+                        eight.release()
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "linear decode failed for ${uriFile.name}", e)
+            null
+        }
     }
 
     /** True when at least one frame was decoded from a >8-bit container (TIFF/PNG). */
@@ -276,17 +391,21 @@ class ImagesFramesInput(
      * the normal BitmapFactory path keeps handling JPEG (and its inSampleSize
      * decoding).
      *
-     * [keepDepth] == true returns CV_16UC3 for MFSR's fusion pass; false returns
-     * CV_8UC3. Both are RGB, which is what the engine and BitmapFactory expect.
+     * [keepDepth] == true returns CV_16UC3 for MFSR's fusion pass and the 16-bit
+     * Light Trails still stack; false returns CV_8UC3. Both are RGB, which is what
+     * the engine and BitmapFactory expect. [fixedExposure] only affects camera RAW,
+     * where it disables LibRaw auto-bright for sequence stacking.
      */
     @Synchronized
     private fun decodeWideDepthFrame(
         uriFile: UriFile,
         keepDepth: Boolean = false,
-        halfSize: Boolean = false
+        halfSize: Boolean = false,
+        fixedExposure: Boolean = false,
+        linear: Boolean = false
     ): Mat? {
         if (RawDecoder.isRawName(uriFile.name)) {
-            return decodeRawFrame(uriFile, keepDepth, halfSize)
+            return decodeRawFrame(uriFile, keepDepth, halfSize, fixedExposure, linear)
         }
 
         val lower = uriFile.name.lowercase(Locale.US)
@@ -378,7 +497,9 @@ class ImagesFramesInput(
     private fun decodeRawFrame(
         uriFile: UriFile,
         keepDepth: Boolean,
-        halfSize: Boolean
+        halfSize: Boolean,
+        fixedExposure: Boolean = false,
+        linear: Boolean = false
     ): Mat? {
         val extension = RawDecoder.extensionOf(uriFile.name).ifBlank { "raw" }
         var tmp: File? = null
@@ -416,7 +537,13 @@ class ImagesFramesInput(
                 }
             }
 
-            decoded = RawDecoder.decode(decodePath, keepDepth, halfSize)
+            decoded = RawDecoder.decode(
+                decodePath,
+                keepDepth,
+                halfSize,
+                fixedExposure = fixedExposure,
+                linear = linear
+            )
             if (decoded == null || decoded.empty()) {
                 Log.w(TAG, "LibRaw could not decode ${uriFile.name}")
                 return null
@@ -454,7 +581,8 @@ class ImagesFramesInput(
             }
 
             Log.i(TAG, "Decoded ${uriFile.name} via LibRaw " +
-                    "(16-bit=$keepDepth, half=$halfSize, ${decoded.cols()}x${decoded.rows()})")
+                    "(16-bit=$keepDepth, half=$halfSize, fixedExposure=$fixedExposure, " +
+                    "${decoded.cols()}x${decoded.rows()})")
             val result = decoded
             decoded = null
             result
@@ -467,6 +595,8 @@ class ImagesFramesInput(
         }
     }
     override val size: Int get() = uris.size
+
+    override fun sessionUris(): List<UriFile> = uris
     
     // Baseline dimensions - will be set during init
     private var baselineWidth: Int = 1920
@@ -489,7 +619,12 @@ class ImagesFramesInput(
      */
     private fun probeResolutions() {
         try {
-            val probeLimit = minOf(uris.size, 100)
+            val probeLimit = minOf(uris.size, EtaSpecs.PROBE_LIMIT)
+            val verifyLimit = minOf(uris.size, EtaSpecs.VERIFY_LIMIT)
+            // The header pass and the baseline verify are ONE progress range. The
+            // verify's counters continue where the probe stopped, so the dialog bar
+            // keeps advancing instead of starting a fresh 0..100 sweep for it.
+            val probeTotal = probeLimit + verifyLimit
             var sawRaw = false
             var sawNonRaw = false
             var fastBaselineSet = false
@@ -500,9 +635,9 @@ class ImagesFramesInput(
             // establishes the baseline from the first decoded frame instead.
             for (i in 0 until probeLimit) {
                 if (cancelCheck?.invoke() == true) return
-                if (i % 10 == 0) {
-                    onProgress(i, probeLimit, "Probing resolution ($i/$probeLimit)...")
-                }
+                // Every item: at most 100 header reads, and a coarse 10-item step
+                // is what made the bar move in 10% jumps.
+                onProgress(i, probeTotal, "Probing resolution (${i + 1}/$probeLimit)...")
                 try {
                     val uriFile = uris[i]
                     if (RawDecoder.isRawName(uriFile.name)) {
@@ -540,13 +675,18 @@ class ImagesFramesInput(
                 android.util.Log.d("ImagesFramesInput", "Mixed RAW and non-RAW selection: normalising frames")
             }
             
-            // Second pass: verify baseline by loading actual first frame
-            val verifyLimit = minOf(uris.size, 10)
+            // Second pass: verify baseline by loading actual first frame. The loop
+            // almost always stops after ONE decode, so the counter advances by the
+            // attempts actually made — reporting the full verify cap would jump the
+            // bar ~9% at the very end (the cap is a bound, not a promise of work).
+            var verifyAttempts = 0
             for (i in 0 until verifyLimit) {
                 if (cancelCheck?.invoke() == true) return
-                if (i % 5 == 0) {
-                    onProgress(probeLimit + i, probeLimit + verifyLimit, "Verifying baseline ($i/$verifyLimit)...")
-                }
+                verifyAttempts = i + 1
+                onProgress(
+                    probeLimit + i, probeTotal,
+                    "Verifying baseline (${i + 1}/$verifyLimit)..."
+                )
                 val probeFrame = getFrameRaw(i)
                 if (probeFrame != null && !probeFrame.empty() && probeFrame.cols() > 0 && probeFrame.rows() > 0) {
                     baselineWidth = probeFrame.cols()
@@ -556,6 +696,8 @@ class ImagesFramesInput(
                 }
                 probeFrame?.release()
             }
+            // The status keeps the "Probing" prefix so it stays in the same phase.
+            onProgress(probeLimit + verifyAttempts, probeTotal, "Probing complete...")
         } catch (e: Exception) {
             android.util.Log.e("ImagesFramesInput", "Init failed, using defaults", e)
         }
@@ -567,6 +709,18 @@ class ImagesFramesInput(
 
     override var width: Int = baselineWidth
     override var height: Int = baselineHeight
+
+    /**
+     * Pixel budget for display-only preview decodes, resolved once per input.
+     * See [getPreviewFrame].
+     */
+    private val previewMaxPixels: Long = uris.firstOrNull()?.context?.let { context ->
+        if (HardwareUtils.isLowEndDevice(context)) {
+            PREVIEW_MAX_PIXELS_LOW_END
+        } else {
+            PREVIEW_MAX_PIXELS
+        }
+    } ?: PREVIEW_MAX_PIXELS
 
     override fun firstFrame(): Mat = getFrame(0) ?: Mat()
 
@@ -772,6 +926,63 @@ class ImagesFramesInput(
     }
 
     /**
+     * Display-only decode for the preview canvas.
+     *
+     * Decodes with a power-of-two [android.graphics.BitmapFactory.Options.inSampleSize]
+     * so a sensor-resolution still does not allocate its full ARGB bitmap and an
+     * equally large RGBA Mat just to be shown on a ~1 MP canvas. The render, export,
+     * frame-picker and MFSR paths keep using [getFrame] at full resolution.
+     */
+    override fun getPreviewFrame(index: Int): Mat? {
+        if (index < 0 || index >= uris.size) return null
+        // Mixed-resolution folders are normalised to the baseline box by getFrame();
+        // a sampled raw decode would bypass that normalisation. Keep them on the
+        // consistent (and rare) full path.
+        if (hasVaryingResolutions) return getFrame(index)
+
+        val w = baselineWidth.coerceAtLeast(1)
+        val h = baselineHeight.coerceAtLeast(1)
+        var sample = 1
+        while ((w / sample).toLong() * (h / sample) > previewMaxPixels && sample < 32) {
+            sample *= 2
+        }
+        if (sample == 1) return getFrame(index)
+        return getFrameRaw(index, sample)
+    }
+
+    /**
+     * Linear fixed-exposure preview for star detection.
+     *
+     * The normal preview follows the user's display path (auto-bright sRGB). That
+     * is the wrong input for a star detector: on a city/light-pollution sky the
+     * auto-bright lifts the sky so far that the stars no longer clear a robust
+     * threshold. This decodes RAW with gamma (1,1) and no_auto_bright, half size.
+     * Non-RAW sources keep the display preview.
+     */
+    @Synchronized
+    override fun getStarPreviewFrame(index: Int): Mat? {
+        if (index < 0 || index >= uris.size) return null
+        val uriFile = uris[index]
+        if (!RawDecoder.isRawName(uriFile.name)) return getPreviewFrame(index)
+        val mat = decodeWideDepthFrame(
+            uriFile,
+            keepDepth = false,
+            halfSize = true,
+            fixedExposure = true,
+            linear = true
+        ) ?: return null
+        if (mat.depth() == CvType.CV_8U && mat.channels() == 3) return mat
+        val out = Mat()
+        try {
+            val scale = if (mat.depth() == CvType.CV_16U) 255.0 / 65535.0 else 255.0
+            mat.convertTo(out, CvType.CV_8UC3, scale)
+            return out
+        } finally {
+            mat.release()
+        }
+    }
+
+    /**
      * Analysis pass: decode at 1/2, 1/4, ... scale directly in the JPEG decoder.
      * Decoding a 12 MP JPEG at quarter scale costs a fraction of a full decode,
      * which is what makes the two-pass render affordable for image sequences.
@@ -836,13 +1047,114 @@ class ImagesFramesInput(
     }
 
     override fun forEachFrame(start: Int, step: Int, progress: (Int, Int) -> Unit, callback: (Int, Int, Mat) -> Boolean) {
+        forEachFrameInternal(start, step, progress, callback) { index -> getFrame(index) }
+    }
+
+    /**
+     * Render-loop walk with the output-sized decode. See [getRenderFrame].
+     */
+    override fun forEachRenderFrame(
+        start: Int,
+        step: Int,
+        targetWidth: Int,
+        targetHeight: Int,
+        progress: (Int, Int) -> Unit,
+        callback: (Int, Int, Mat) -> Boolean
+    ) {
+        val sample = if (hasVaryingResolutions) 1 else renderSample(targetWidth, targetHeight)
+        Log.d(
+            TAG,
+            "Render decode: ${baselineWidth}x$baselineHeight at 1/$sample " +
+                    "for target ${targetWidth}x$targetHeight" +
+                    if (hasVaryingResolutions) " (mixed resolutions: full path)" else ""
+        )
+
+        // A frame whose decoded size differs from the first render frame would
+        // break the stacking filters (they add per-pixel) and the stabilization
+        // ordinals. probeResolutions() only inspects the first 100 files, so an
+        // outlier beyond that can slip through. Normalise it to the baseline box
+        // and scale that box to the expected render size.
+        var expectedWidth = -1
+        var expectedHeight = -1
+        forEachFrameInternal(start, step, progress, callback) { index ->
+            val frame = getRenderFrame(index, targetWidth, targetHeight) ?: return@forEachFrameInternal null
+            if (expectedWidth < 0) {
+                expectedWidth = frame.cols()
+                expectedHeight = frame.rows()
+                frame
+            } else if (frame.cols() != expectedWidth || frame.rows() != expectedHeight) {
+                val decodedW = frame.cols()
+                val decodedH = frame.rows()
+                frame.release()
+                Log.w(
+                    TAG,
+                    "Render frame $index was ${decodedW}x$decodedH, expected " +
+                            "${expectedWidth}x$expectedHeight; normalising"
+                )
+                val full = getFrame(index) ?: return@forEachFrameInternal null
+                val small = Mat()
+                try {
+                    Imgproc.resize(
+                        full, small,
+                        org.opencv.core.Size(expectedWidth.toDouble(), expectedHeight.toDouble()),
+                        0.0, 0.0,
+                        if (full.cols() > expectedWidth) Imgproc.INTER_AREA else Imgproc.INTER_LINEAR
+                    )
+                    small
+                } catch (e: Exception) {
+                    Log.w(TAG, "normalise failed for render frame $index", e)
+                    small.release()
+                    null
+                } finally {
+                    full.release()
+                }
+            } else {
+                frame
+            }
+        }
+    }
+
+    /**
+     * Sampled decode for the video render, so the per-frame transient is sized by
+     * the output instead of by the sensor. Mixed-resolution folders keep the full
+     * baseline fill/fit path; RAW and wide-depth frames are handled by
+     * [getFrameRaw].
+     *
+     * [targetWidth]/[targetHeight] are in source orientation (the caller swaps
+     * them for a 90/270 degree Transform rotation).
+     */
+    override fun getRenderFrame(index: Int, targetWidth: Int, targetHeight: Int): Mat? {
+        if (index < 0 || index >= uris.size) return null
+        if (hasVaryingResolutions) return getFrame(index)
+        val sample = renderSample(targetWidth, targetHeight)
+        if (sample <= 1) return getFrame(index)
+        return getFrameRaw(index, sample)
+    }
+
+    /**
+     * Largest power-of-two JPEG decoder sample that still covers the render
+     * target, so pass 2 never upscales. On a 21.4 MP folder rendered at 1440p it
+     * picks 2x (2672x2004), which keeps headroom for the stabilization crop while
+     * cutting the per-frame Bitmap from 85.7 MB to 21.4 MB. See [DecodeScale].
+     */
+    private fun renderSample(targetWidth: Int, targetHeight: Int): Int = DecodeScale.sampleCovering(
+        baselineWidth, baselineHeight, targetWidth, targetHeight
+    )
+
+    private fun forEachFrameInternal(
+        start: Int,
+        step: Int,
+        progress: (Int, Int) -> Unit,
+        callback: (Int, Int, Mat) -> Boolean,
+        decode: (Int) -> Mat?
+    ) {
         val stride = step.coerceAtLeast(1)
         var counter = start
         val totalFramesToProcess = (size - start).coerceAtLeast(0)
         var skipped = 0
         var consecutiveFailures = 0
         while (counter < size) {
-            val frame = getFrame(counter)
+            val frame = decode(counter)
             if (frame == null) {
                 // ONE unreadable frame must not cancel the render. This used to be
                 // `?: break`, so a single transient CvException in the decoder aborted

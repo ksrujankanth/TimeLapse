@@ -23,6 +23,15 @@ import com.dan.timelapse.framesinput.VideoFramesInput
 import com.dan.timelapse.output.ImageFormatRules
 import com.dan.timelapse.output.ImageFormatConverter
 import com.dan.timelapse.output.ImageOutputFormat
+import com.dan.timelapse.stabilization.DEFAULT_CROP_ZOOM
+import com.dan.timelapse.stabilization.STABILIZATION_SMOOTHING_DEFAULT_MS
+import com.dan.timelapse.stabilization.STABILIZATION_SMOOTHING_MAX_MS
+import com.dan.timelapse.stabilization.STABILIZATION_SMOOTHING_MIN_MS
+import com.dan.timelapse.stabilization.StabilizationCanvasMode
+import com.dan.timelapse.stabilization.StabilizationCropOverflow
+import com.dan.timelapse.stabilization.StabilizationReferenceFrame
+import com.dan.timelapse.stabilization.StabilizationTrackTarget
+import com.dan.timelapse.stabilization.MAX_AUTO_CROP_ZOOM
 import com.dan.timelapse.utils.OutputParams
 import com.dan.timelapse.utils.RenderOverrides
 import com.dan.timelapse.utils.Settings
@@ -31,6 +40,7 @@ import com.dan.timelapse.utils.HardwareUtils
 import com.dan.timelapse.utils.getJvmUsedMemoryMB
 import com.dan.timelapse.utils.getJvmMaxMemoryMB
 import com.dan.timelapse.utils.getTimestamp
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -134,6 +144,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     
     private val _isRenderValid = MutableLiveData(false)
     val isRenderValid: LiveData<Boolean> = _isRenderValid
+
+    /** True when the rendered STILL matches the current settings. */
+    private val _isStillRenderValid = MutableLiveData(false)
+    val isStillRenderValid: LiveData<Boolean> = _isStillRenderValid
     
     private val _previewProgress = MutableLiveData(0.0f)
     val previewProgress: LiveData<Float> = _previewProgress
@@ -187,9 +201,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun pickerSkipFrames(): Int =
         InputSpeed.strideFor(_visualEffect.value ?: Effect.NONE, _skipFrames.value ?: 1)
 
-    /** False when the current effect ignores input speed (Super Resolution). */
+    /** False when the current effect ignores input speed (Super Resolution, Star Stack). */
     fun isInputSpeedApplicable(): Boolean =
-        InputSpeed.strideFor(_visualEffect.value ?: Effect.NONE, 2) > 1
+        !(_visualEffect.value ?: Effect.NONE).ignoresInputSpeed
+
+    /**
+     * Stack window the renderer will actually use for the current settings.
+     *
+     * A windowed filter emits nothing until its window is full, so the first
+     * output frame corresponds to source frame `trimStart + (window-1)*stride`.
+     * The picker<->source mapping must include that offset or every picked frame
+     * is saved `(window-1)*stride` source frames away from the request.
+     */
+    private fun pickerStackWindow(): Int {
+        val base = _visualEffect.value ?: Effect.NONE
+        // An endless render accumulates instead of buffering a window, so its
+        // first output is source frame 0, not `window - 1`.
+        val effect = if (_isEndless.value == true) base.toEndless() else base
+        if (!effect.usesStackWindow) return 1
+        val input = framesInput.value ?: return 1
+        val lastIndex = (input.size - 1).coerceAtLeast(0)
+        val start = (_trimStart.value ?: 0).coerceIn(0, lastIndex)
+        val end = (_trimEnd.value ?: lastIndex).coerceIn(start, lastIndex)
+        val stride = pickerSkipFrames()
+        val delivered = InputSpeed.deliveredCount(end - start + 1, stride)
+        return InputSpeed.effectiveWindow(_frameBlending.value ?: 10, delivered)
+    }
 
     /**
      * Store a picker value. Millisecond values from a rendered timeline are
@@ -202,27 +239,85 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val lastIndex = (input.size - 1).coerceAtLeast(0)
-        val sourceIndex = if (pickerUsesRenderedTimeline()) {
+        val renderedTimeline = pickerUsesRenderedTimeline()
+        val sourceIndex = if (renderedTimeline) {
             val outFps = (_outputFps.value ?: _previewFps.value ?: 30).coerceAtLeast(1)
-            val renderedFrame = ((value / 1000.0) * outFps).toInt()
-            val startFrame = (_trimStart.value ?: 0).coerceAtLeast(0)
-            startFrame + renderedFrame * pickerSkipFrames()
+            val renderedFrame = com.dan.timelapse.utils.RenderedTimeline
+                .renderedFrameAtMs(value, outFps)
+            com.dan.timelapse.utils.RenderedTimeline.sourceFrameForRendered(
+                renderedFrame = renderedFrame,
+                trimStartFrame = _trimStart.value ?: 0,
+                stride = pickerSkipFrames(),
+                windowFrames = pickerStackWindow()
+            )
         } else {
             value.toInt()
         }
-        _selectedFramePositionMs.value = sourceIndex.coerceIn(0, lastIndex).toLong()
+        // A rendered preview only contains the trimmed range: its slider maps the
+        // last rendered frame one tick past the last source frame, which must clamp
+        // to the TRIM end, not to the end of the full source clip.
+        val maxIndex = if (renderedTimeline) {
+            (_trimEnd.value ?: lastIndex).coerceIn(0, lastIndex)
+        } else {
+            lastIndex
+        }
+        val clamped = sourceIndex.coerceIn(0, maxIndex)
+        invalidateStillForFrameChange(clamped)
+        _selectedFramePositionMs.value = clamped.toLong()
+    }
+
+    /**
+     * A rendered still belongs to ONE source frame. Picking a different frame
+     * must drop it, or the Finish screen keeps saying "Frame N" while Save/Share
+     * copies the still of the previously selected frame.
+     */
+    private fun invalidateStillForFrameChange(frame: Int) {
+        if (_processedImageUri.value == null) return
+        if (processedImageSourceFrame == frame) return
+        processedImageSourceFrame = null
+        experimentalRefinedUri = null
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            _processedImageUri.value = null
+        } else {
+            _processedImageUri.postValue(null)
+        }
     }
 
     /**
      * Inverse of [setSelectedFrameFromPicker]: the position in milliseconds on
-     * the currently rendered preview that corresponds to a source frame.
+     * the currently rendered video that corresponds to a source frame.
+     *
+     * Uses the rendered timeline whenever a rendered video exists — including for
+     * IMAGE sequences. The Finish screen's Save/Share fallback decodes the picked
+     * frame out of `lastGeneratedFilePath`; returning the raw source index for
+     * images treated frame 50 as 50 ms (~ frame 1 at 30 fps), so the saved still
+     * was never the frame the user had picked.
      */
     fun renderedPositionMsForSourceFrame(sourceIndex: Int): Long {
-        if (!pickerUsesRenderedTimeline()) return sourceIndex.toLong()
-        val startFrame = (_trimStart.value ?: 0).coerceAtLeast(0)
-        val renderedFrame = ((sourceIndex - startFrame).coerceAtLeast(0)) / pickerSkipFrames()
-        val outFps = (_outputFps.value ?: _previewFps.value ?: 30).coerceAtLeast(1)
-        return renderedFrame.toLong() * 1000L / outFps
+        if (_processedVideoUri.value == null) return sourceIndex.toLong()
+        return com.dan.timelapse.utils.RenderedTimeline.sourceFrameToRenderedMs(
+            sourceIndex = sourceIndex,
+            trimStartFrame = _trimStart.value ?: 0,
+            stride = pickerSkipFrames(),
+            outputFps = _outputFps.value ?: _previewFps.value ?: 30,
+            windowFrames = pickerStackWindow()
+        )
+    }
+
+    /**
+     * Ordinal (0-based) of the rendered output frame that shows [sourceIndex].
+     * Used by Save/Share-Image to decode the exact output frame rather than
+     * seeking to a boundary timestamp where floating-point rounding can land on
+     * the neighbouring frame.
+     */
+    fun renderedFrameForSourceFrame(sourceIndex: Int): Long {
+        if (_processedVideoUri.value == null) return sourceIndex.toLong()
+        return com.dan.timelapse.utils.RenderedTimeline.renderedFrameForSource(
+            sourceIndex = sourceIndex,
+            trimStartFrame = _trimStart.value ?: 0,
+            stride = pickerSkipFrames(),
+            windowFrames = pickerStackWindow()
+        ).toLong()
     }
     
     private val _autoSaveAfterRender = MutableLiveData(false)
@@ -230,19 +325,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var suppressAutoSaveOnce = false
 
-    // ===== Render Valid Check =====
-    private var _lastRenderConfig: String = ""
-    
+    // ===== Render freshness =====
+    /**
+     * Does the output match the settings? Every renderer-relevant change bumps the
+     * revision; a render records the revision it started from and compares on
+     * completion, so an edit made mid-render leaves the file stale. See
+     * [com.dan.timelapse.utils.RenderFreshness].
+     *
+     * Two outputs are tracked separately on purpose: exporting a still must never
+     * make a stale video look current (or the reverse).
+     */
+    private val renderFreshness = com.dan.timelapse.utils.RenderFreshness()
+
     fun invalidateRender() {
+        renderFreshness.invalidate()
         _isRenderValid.value = false
+        _isStillRenderValid.value = false
     }
-    
-    fun checkAndUpdateRenderValid(currentConfig: String) {
-        if (_lastRenderConfig != currentConfig) {
-            _lastRenderConfig = currentConfig
-            _isRenderValid.value = true
-        }
+
+    /** Call once before a render starts; its completion compares against this. */
+    fun beginRender() {
+        renderFreshness.begin()
     }
+
+    private fun renderIsCurrent(): Boolean = renderFreshness.isCurrent()
     
     fun updatePreviewProgress(progress: Float) {
         _previewProgress.value = progress.coerceIn(0.0f, 1.0f)
@@ -333,6 +439,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun cancelProcessing() {
         _isProcessingCancelled.postValue(true)
     }
+
+    /**
+     * Clears ONLY the cancel flag. A new still export must not inherit a cancel
+     * from an earlier render, but [resetProcessingState] also wipes progress/ETA
+     * text that may belong to another live job, so the still dialog calls this.
+     */
+    fun clearProcessingCancelled() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            _isProcessingCancelled.value = false
+        } else {
+            _isProcessingCancelled.postValue(false)
+        }
+    }
     
     fun resetProcessingState() {
         // Callable from BOTH threads. MainActivity.clearSavedSession() runs inside
@@ -367,6 +486,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleEndless() {
         _isEndless.value = !(_isEndless.value ?: false)
+        invalidateRender()
     }
 
     fun shouldLoopFrame(currentIndex: Int, endFrame: Int): Boolean {
@@ -381,6 +501,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _firstFrameMask = MutableLiveData<Mat?>()
     val firstFrameMask: LiveData<Mat?> = _firstFrameMask
+    private var lastFirstFrameMaskHash = 0
 
     private val _trimRange = MutableLiveData<Pair<Float, Float>>(Pair(1f, 100f))
     val trimRange: LiveData<Pair<Float, Float>> = _trimRange
@@ -398,25 +519,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isStabilized = MutableLiveData(false)
     val isStabilized: LiveData<Boolean> = _isStabilized
 
-    // Alignment strategy: true = align to first frame, false = sequential (frame-to-frame)
-    // Default is SMOOTH mode (alignToFirstFrame = false). On a real panning clip
-    // anchor mode measured jitter_rms 1.07 vs 0.70 for the unstabilized source — it
-    // pins the pan, then pops when the pan reaches the crop clamp — while smooth
-    // removes the jitter and keeps the pan. "Lock to first frame" remains available
-    // for tripods via the mask editor's More menu.
+    // Motion mode: false = Smooth (remove jitter and keep pans), true = Lock.
+    // Smooth remains the default; Lock plus the reference frame / roll / canvas
+    // groups lives directly on the Transform tab.
     private val _alignToFirstFrame = MutableLiveData(false)
     val alignToFirstFrame: LiveData<Boolean> = _alignToFirstFrame
 
-    // Stabilization zoom factor: 1.0 = keep original, >1.0 = auto-crop black borders
-    // Maximum auto-crop the stabilizer may use, as a zoom factor.
-    // 1.0 = never crop (black/replicated edges are possible), 1.10 = 10%.
-    private val _stabilizationZoom = MutableLiveData(1.05f)
+    /** What the tracker follows: Auto, Scene, Stars, or Mask. */
+    private val _stabilizationTarget =
+        MutableLiveData(StabilizationTrackTarget.AUTO)
+    val stabilizationTarget: LiveData<StabilizationTrackTarget> = _stabilizationTarget
+
+    /** Track outside the painted mask (invert mask selection). */
+    private val _stabilizationInvertMask = MutableLiveData(false)
+    val stabilizationInvertMask: LiveData<Boolean> = _stabilizationInvertMask
+
+    /** Lock reference frame. Only used when alignToFirstFrame is true. */
+    private val _stabilizationReference =
+        MutableLiveData(StabilizationReferenceFrame.FIRST)
+    val stabilizationReference: LiveData<StabilizationReferenceFrame> = _stabilizationReference
+
+    /** Translation-only when false: keeps horizons level by skipping roll. */
+    private val _stabilizationRoll = MutableLiveData(true)
+    val stabilizationRoll: LiveData<Boolean> = _stabilizationRoll
+
+    /**
+     * Maximum auto-crop as a zoom factor. 1.10 = 10% default, 1.25 = 25% cap.
+     * Only read when canvas mode is CROP_TO_FILL.
+     */
+    private val _stabilizationZoom = MutableLiveData(DEFAULT_CROP_ZOOM)
     val stabilizationZoom: LiveData<Float> = _stabilizationZoom
 
-    // Smoothing window in frames. Sigma = window / 6, and the filter is
-    // zero-phase, so this controls strength only, never lag.
-    private val _stabilizationSmoothing = MutableLiveData(60)
-    val stabilizationSmoothing: LiveData<Int> = _stabilizationSmoothing
+    private val _stabilizationCanvasMode =
+        MutableLiveData(StabilizationCanvasMode.CROP_TO_FILL)
+    val stabilizationCanvasMode: LiveData<StabilizationCanvasMode> = _stabilizationCanvasMode
+
+    private val _stabilizationCropOverflow =
+        MutableLiveData(StabilizationCropOverflow.EXPAND_CANVAS)
+    val stabilizationCropOverflow: LiveData<StabilizationCropOverflow> =
+        _stabilizationCropOverflow
+
+    // Smoothing strength in output-playback milliseconds (150..1500 ms sigma).
+    // Converted to frames with output FPS at render time.
+    private val _stabilizationSmoothingMs =
+        MutableLiveData(STABILIZATION_SMOOTHING_DEFAULT_MS)
+    val stabilizationSmoothingMs: LiveData<Int> = _stabilizationSmoothingMs
+
+    // Compact readout of what the last analysis actually chose.
+    private val _stabilizationStatus = MutableLiveData("")
+    val stabilizationStatus: LiveData<String> = _stabilizationStatus
 
     private val _orientation = MutableLiveData(0)
     val orientation: LiveData<Int> = _orientation
@@ -446,7 +597,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _translationY = MutableLiveData(0f)
     val translationY: LiveData<Float> = _translationY
 
-    private val _visualEffect = MutableLiveData(Effect.AVERAGE)
+    // Light Trails is the default look: it is the one effect this app is built
+    // around, and an app that opens on "None" hides every control that matters
+    // until the user finds the picker. A saved session still wins (see
+    // loadLastSession), so this only seeds a fresh session.
+    private val _visualEffect = MutableLiveData(Effect.LIGHTEST_PIXELS)
     val visualEffect: LiveData<Effect> = _visualEffect
 
     private val _isEndless = MutableLiveData(false)
@@ -462,13 +617,70 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _frameBlending = MutableLiveData(10)
     val frameBlending: LiveData<Int> = _frameBlending
 
+    /** Label of the selected Star Stack run, shown on the Studio tray button. */
+    val starRunLabel = MutableLiveData<String?>(null)
+
     /**
-     * 0 = equal weights, 100 = maximum bias toward the newest / brightest frame.
-     * Only the two weighted-average effects consume it; Average, Median and Darken
-     * are unweighted by definition.
+     * 0 = equal weights (plain Average), 100 = newest frame only. Between them
+     * Motion Blur uses an exponential decay `r = 1 - (bias/100)^1.6`, so older
+     * frames taper off smoothly instead of forming a flat tail. Only the two
+     * weighted-average effects consume it; Average, Median and Darken are
+     * unweighted by definition.
      */
     private val _blendBias = MutableLiveData(50)
     val blendBias: LiveData<Int> = _blendBias
+
+    /**
+     * Largest output scale Super Resolution may use, 1..4. It is a CEILING: the
+     * memory / frame-count / phase-coverage policy can still pick lower, which is
+     * why the UI says "up to". 1x fuses the frames without enlarging them, which is
+     * a real use (noise and detail gain at native size). 4x is the historical
+     * behaviour and stays the default.
+     */
+    private val _mfsrMaxScale = MutableLiveData(4f)
+    val mfsrMaxScale: LiveData<Float> = _mfsrMaxScale
+
+    /** Star Stack sky brightness slider, 0..100; see StarStackMath.skyTargetForSlider. */
+    private val _starSkyBrightness = MutableLiveData(
+        com.dan.timelapse.deepsky.StarStackMath.DEFAULT_SKY_SLIDER
+    )
+    val starSkyBrightness: LiveData<Int> = _starSkyBrightness
+
+    // Per-effect controls (defaults preserve the measured/tuned behavior).
+    private val _cleanGhostReject = MutableLiveData(true)
+    val cleanGhostReject: LiveData<Boolean> = _cleanGhostReject
+    private val _cleanMatchBrightness = MutableLiveData(true)
+    val cleanMatchBrightness: LiveData<Boolean> = _cleanMatchBrightness
+    private val _cleanDetail = MutableLiveData(50)
+    val cleanDetail: LiveData<Int> = _cleanDetail
+    private val _cleanChromaDenoise = MutableLiveData(true)
+    val cleanChromaDenoise: LiveData<Boolean> = _cleanChromaDenoise
+
+    private val _starRepairHotPixels = MutableLiveData(true)
+    val starRepairHotPixels: LiveData<Boolean> = _starRepairHotPixels
+    private val _starRemoveSkyglow = MutableLiveData(true)
+    val starRemoveSkyglow: LiveData<Boolean> = _starRemoveSkyglow
+    private val _starDenoiseChroma = MutableLiveData(true)
+    val starDenoiseChroma: LiveData<Boolean> = _starDenoiseChroma
+
+    private val _mfsrDetailEnhance = MutableLiveData(true)
+    val mfsrDetailEnhance: LiveData<Boolean> = _mfsrDetailEnhance
+
+    private val _motionExtractAbsolute = MutableLiveData(false)
+    val motionExtractAbsolute: LiveData<Boolean> = _motionExtractAbsolute
+    private val _motionExtractGain = MutableLiveData(1)
+    val motionExtractGain: LiveData<Int> = _motionExtractGain
+
+    /** Per-effect alignment options (defaults preserve existing behaviour). */
+    private val _lightTrailsAlign = MutableLiveData(
+        com.dan.timelapse.stabilization.LightTrailsAlignTarget.OFF
+    )
+    val lightTrailsAlign: LiveData<com.dan.timelapse.stabilization.LightTrailsAlignTarget> =
+        _lightTrailsAlign
+    private val _hdrAlignBracket = MutableLiveData(true)
+    val hdrAlignBracket: LiveData<Boolean> = _hdrAlignBracket
+    private val _motionExtractAlign = MutableLiveData(true)
+    val motionExtractAlign: LiveData<Boolean> = _motionExtractAlign
 
     // Skip frames feature: 1 = process all frames, 2 = skip every other frame, etc.
     private val _skipFrames = MutableLiveData(1)
@@ -521,6 +733,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /**
      * Still-image Save format. AUTO resolves to DNG for camera RAW, PNG for
      * 16-bit TIFF/PNG, and JPEG for everything else (see ImageFormatRules).
+     * The 16-bit Light Trails still resolves to TIFF (sRGB-gamma data, so TIFF is
+     * the predictable interchange). Star Stack from RAW/high-bit sources also
+     * resolves to TIFF; Star Stack from an ordinary JPEG burst keeps JPEG.
      */
     private val _imageOutputFormat = MutableLiveData(ImageOutputFormat.AUTO)
     val imageOutputFormat: LiveData<ImageOutputFormat> = _imageOutputFormat
@@ -569,6 +784,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setLastProcessedParams(params: OutputParams?) {
         _lastProcessedParams = params
         _isSaveReady.value = params != null
+        // Video render completed: it is fresh only if nothing changed meanwhile.
+        if (params != null) _isRenderValid.value = renderIsCurrent()
     }
 
     /** Explicitly enable/disable Save/Share (e.g. after a cancelled render). */
@@ -627,21 +844,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun triggerSaveStill() { _triggerSaveStill.value = Unit }
 
     fun setFramesInput(input: FramesInput?) {
+        setFramesInput(input, keepEffectState = false)
+    }
+
+    /**
+     * @param keepEffectState true on a session restore. `loadLastSession()` has already
+     *   applied the saved effect, Endless flag and Intensity; resetting them here (as a
+     *   NEW media pick must) silently discarded exactly the three settings the session
+     *   exists to remember. The media-type defaults still apply to every other field.
+     */
+    fun setFramesInput(input: FramesInput?, keepEffectState: Boolean) {
         isMediaLoading.postValue(true)
         lastGeneratedFilePath = null
         _framesInput.value?.release()
         _framesInput.value = input
+        clearStabilizationStatus()
         isMediaLoading.postValue(false)
         if (input != null) {
             // A RAW session and an 8-bit session remember different Save formats.
             restoreImageOutputFormatFor((input as? ImagesFramesInput)?.hasRawFrames == true)
             _firstFrame.value = input.firstFrame()
             _firstFrameMask.value = Mat()
+            lastFirstFrameMaskHash = 0
             
             // Reset UI states to defaults on media load
-            _isEndless.value = false
-            _visualEffect.value = Effect.NONE
-            _frameBlending.value = minOf(10, input.size).coerceAtLeast(2)
+            if (!keepEffectState) {
+                _isEndless.value = false
+                _visualEffect.value = Effect.LIGHTEST_PIXELS
+                _frameBlending.value = minOf(10, input.size).coerceAtLeast(2)
+            }
 
             // A frame picked for the previous media must never leak into the new one.
             _selectedFramePositionMs.value = null
@@ -659,59 +890,83 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 else -> 30
             }
             _previewFps.value = defaultPreviewFps
-            
-            // CONSTRAINT 1: Set default trim range based on input type
-            if (input is VideoFramesInput) {
-                // For video, default to 10 seconds max (min of 300 frames at 30fps or total frames)
-                val defaultEnd = minOf(300f, input.size.toFloat())
-                _trimRange.postValue(Pair(1f, defaultEnd))
 
-                // THE FIX: Use floating-point division (1000.0) and initialize 0-based indices
-                _trimStartMs.postValue(0L)
-                val endMs = (defaultEnd * 1000.0 / (input.fps.coerceAtLeast(1))).toLong()
-                _trimEndMs.postValue(endMs)
-                _trimStart.postValue(0)
-                _trimEnd.postValue(defaultEnd.toInt() - 1)
-            } else {
-                // Images: Default to 300 frames max (safe chunk to prevent device lock-up)
-                val defaultEnd = minOf(300f, input.size.toFloat())
-                _trimRange.postValue(Pair(1f, defaultEnd))
+            if (!keepEffectState) {
+                // CONSTRAINT 1: Set default trim range based on input type
+                if (input is VideoFramesInput) {
+                    // For video, default to 10 seconds max (min of 300 frames at 30fps or total frames)
+                    val defaultEnd = minOf(300f, input.size.toFloat())
+                    _trimRange.postValue(Pair(1f, defaultEnd))
 
-                // THE FIX: Use floating-point division and initialize 0-based indices
-                _trimStartMs.postValue(0L)
-                _trimEndMs.postValue(((input.size - 1) * 1000.0 / 30).toLong())
-                _trimStart.postValue(0)
-                _trimEnd.postValue(defaultEnd.toInt() - 1)
-            }
-            
-            // Restore per-URI trim if previously saved
-            val uri = input.videoUri
-            if (uri != null) {
-                val prefs = getApplication<Application>().getSharedPreferences("TimeLapsePrefs", Context.MODE_PRIVATE)
-                val savedStart = prefs.getInt("trim_start_${uri.hashCode()}", -1)
-                val savedEnd = prefs.getInt("trim_end_${uri.hashCode()}", -1)
-                if (savedEnd > savedStart) {
-                    _trimRange.postValue(Pair(savedStart.toFloat(), savedEnd.toFloat()))
+                    // THE FIX: Use floating-point division (1000.0) and initialize 0-based indices
+                    _trimStartMs.postValue(0L)
+                    val endMs = (defaultEnd * 1000.0 / (input.fps.coerceAtLeast(1))).toLong()
+                    _trimEndMs.postValue(endMs)
+                    _trimStart.postValue(0)
+                    _trimEnd.postValue(defaultEnd.toInt() - 1)
+                } else {
+                    // Images: Default to 300 frames max (safe chunk to prevent device lock-up)
+                    val defaultEnd = minOf(300f, input.size.toFloat())
+                    _trimRange.postValue(Pair(1f, defaultEnd))
+
+                    // THE FIX: Use floating-point division and initialize 0-based indices
+                    _trimStartMs.postValue(0L)
+                    _trimEndMs.postValue(((input.size - 1) * 1000.0 / 30).toLong())
+                    _trimStart.postValue(0)
+                    _trimEnd.postValue(defaultEnd.toInt() - 1)
+                }
+
+                // Restore per-URI trim if previously saved
+                val uri = input.videoUri
+                if (uri != null) {
+                    val prefs = getApplication<Application>().getSharedPreferences("TimeLapsePrefs", Context.MODE_PRIVATE)
+                    val savedStart = prefs.getInt("trim_start_${uri.hashCode()}", -1)
+                    val savedEnd = prefs.getInt("trim_end_${uri.hashCode()}", -1)
+                    if (savedEnd > savedStart) {
+                        _trimRange.postValue(Pair(savedStart.toFloat(), savedEnd.toFloat()))
+                        // Keep the 0-based frame bounds and ms mirrors in sync with the
+                        // restored range: the frame picker and Save-Image mapping read
+                        // _trimStart, while VideoProcessor reads trimRange. A stale 0 here
+                        // saved/rendered a frame offset by the trim start.
+                        val fps = input.fps.coerceAtLeast(1)
+                        _trimStart.postValue((savedStart - 1).coerceAtLeast(0))
+                        _trimEnd.postValue((savedEnd - 1).coerceAtLeast(0))
+                        _trimStartMs.postValue(((savedStart - 1).coerceAtLeast(0) * 1000.0 / fps).toLong())
+                        _trimEndMs.postValue((savedEnd * 1000.0 / fps).toLong())
+                    }
                 }
             }
+            // On a session restore loadLastSession() already restored the trim
+            // range and rotation. Resetting them here (the new-media path) made
+            // every restored trim fall back to a 300-frame default and rotation 0.
 
             if (maxOf(input.width, input.height) < 3840 && _resolution.value == Settings.RES_4K) {
                 _resolution.value = Settings.RES_1080P
             }
 
-            _rotation.value = 0
-            _cropRatio.value = CropRatio.SOURCE
-            _transformState.value = TransformState() // Reset transform state
-            _previewTransform.value = PreviewTransformState()
+            if (!keepEffectState) {
+                _rotation.value = 0
+                _cropRatio.value = CropRatio.SOURCE
+                _transformState.value = TransformState() // Reset transform state
+                _previewTransform.value = PreviewTransformState()
+            } else {
+                // Keep the rotation restored by loadLastSession and re-derive the
+                // transform state from it (crop is not persisted per session).
+                _transformState.value = (_transformState.value ?: TransformState()).copy(
+                    rotation = _rotation.value ?: 0
+                )
+            }
         } else {
             _firstFrame.value = null
             _firstFrameMask.value = null
+            lastFirstFrameMaskHash = 0
             _trimRange.value = Pair(1f, 100.0f)
             _selectedFramePositionMs.value = null
         }
         setLastProcessedParams(null)
         _processedVideoUri.value = null
         _processedImageUri.value = null
+        processedImageSourceFrame = null
         experimentalRefinedUri = null
         pendingFullResAction = null
     }
@@ -737,13 +992,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     var pendingFullResAction: String? = null
     var experimentalRefinedUri: Uri? = null
 
+    /**
+     * Source frame the current rendered still was anchored on. Set by the
+     * renderers; Save/Share use it (through [invalidateStillForFrameChange]) to
+     * refuse to copy a still that belongs to a different frame than the one the
+     * Finish screen currently shows as selected.
+     */
+    private var processedImageSourceFrame: Int? = null
+
+    fun setProcessedImageSourceFrame(index: Int?) {
+        processedImageSourceFrame = index
+    }
+
     fun setProcessedImageUri(uri: Uri?) {
+        // A cleared still no longer has a frame to belong to.
+        if (uri == null) processedImageSourceFrame = null
         // Format conversion runs on an IO thread; LiveData.setValue would throw
         // "Cannot invoke setValue on a background thread" there.
+        val fresh = uri != null && renderIsCurrent()
         if (Looper.myLooper() == Looper.getMainLooper()) {
             _processedImageUri.value = uri
+            _isStillRenderValid.value = fresh
         } else {
             _processedImageUri.postValue(uri)
+            _isStillRenderValid.postValue(fresh)
         }
     }
 
@@ -1035,7 +1307,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setFirstFrameMask(mask: Mat) {
+        val hash = maskContentHash(mask)
         _firstFrameMask.value = mask
+        if (hash != lastFirstFrameMaskHash) {
+            lastFirstFrameMaskHash = hash
+            invalidateRender()
+        }
+    }
+
+    /** Content hash of the current stabilization mask, or 0 when absent/empty. */
+    fun firstFrameMaskHash(): Int = maskContentHash(_firstFrameMask.value)
+
+    /**
+     * Pixel-content key for the mask. [Mat.hashCode] is object identity, so a
+     * mask re-saved by the editor hashed differently even when unchanged and
+     * an in-place edit hashed the same.
+     */
+    private fun maskContentHash(mask: Mat?): Int {
+        if (mask == null || mask.empty()) return 0
+        if (mask.depth() != org.opencv.core.CvType.CV_8U || !mask.isContinuous()) {
+            return mask.hashCode()
+        }
+        val count = mask.total() * mask.channels()
+        if (count <= 0L || count > Int.MAX_VALUE) return mask.hashCode()
+        val bytes = ByteArray(count.toInt())
+        mask.get(0, 0, bytes)
+        return java.util.Arrays.hashCode(bytes)
     }
 
     fun setTrimFrames(start: Int, end: Int) {
@@ -1161,30 +1458,97 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun cycleAspectRatio() {
         currentRatioIndex = (currentRatioIndex + 1) % CropRatio.values().size
-        _cropRatio.value = CropRatio.values()[currentRatioIndex]
+        setCropRatio(CropRatio.values()[currentRatioIndex])
     }
     
     fun setStabilization(enabled: Boolean) {
         _isStabilized.value = enabled
+        clearStabilizationStatus()
+        invalidateRender()
+    }
+
+    fun setStabilizationTarget(target: StabilizationTrackTarget) {
+        if (_stabilizationTarget.value == target) return
+        _stabilizationTarget.value = target
+        clearStabilizationStatus()
+        invalidateRender()
+    }
+
+    fun setStabilizationInvertMask(enabled: Boolean) {
+        if (_stabilizationInvertMask.value == enabled) return
+        _stabilizationInvertMask.value = enabled
+        clearStabilizationStatus()
+        invalidateRender()
     }
 
     fun setAlignToFirstFrame(align: Boolean) {
         _alignToFirstFrame.value = align
+        clearStabilizationStatus()
+        invalidateRender()
     }
 
-    fun setStabilizationSmoothing(window: Int) {
-        // 5..200 frames. 30 = light, 60 = medium, 120 = strong.
-        _stabilizationSmoothing.value = window.coerceIn(5, 200)
+    fun setStabilizationReference(reference: StabilizationReferenceFrame) {
+        if (_stabilizationReference.value == reference) return
+        _stabilizationReference.value = reference
+        clearStabilizationStatus()
+        invalidateRender()
+    }
+
+    fun setStabilizationRoll(enabled: Boolean) {
+        if (_stabilizationRoll.value == enabled) return
+        _stabilizationRoll.value = enabled
+        clearStabilizationStatus()
+        invalidateRender()
+    }
+
+    fun setStabilizationSmoothingMs(ms: Int) {
+        val safe = ms.coerceIn(
+            STABILIZATION_SMOOTHING_MIN_MS,
+            STABILIZATION_SMOOTHING_MAX_MS
+        )
+        if (_stabilizationSmoothingMs.value == safe) return
+        _stabilizationSmoothingMs.value = safe
+        clearStabilizationStatus()
+        invalidateRender()
     }
 
     fun setStabilizationZoom(zoom: Float) {
-        // Interpreted as the maximum auto-crop: 1.0 (none) .. 1.10 (10%).
-        _stabilizationZoom.value = zoom.coerceIn(1.0f, 1.1f)
+        // Maximum auto-crop: 1.05 (5%) .. 1.25 (25%); default 10%.
+        _stabilizationZoom.value = zoom.coerceIn(1.0f, MAX_AUTO_CROP_ZOOM.toFloat())
+        clearStabilizationStatus()
+        invalidateRender()
     }
 
-    /** @param percent 0, 5 or 10 */
+    /** @param percent 5..25 in 5% steps for Crop to fill. */
     fun setStabilizationCropPercent(percent: Int) {
-        _stabilizationZoom.value = 1.0f + percent.coerceIn(0, 10) / 100.0f
+        val safe = percent.coerceIn(5, 25)
+        _stabilizationZoom.value = 1.0f + safe / 100.0f
+        clearStabilizationStatus()
+        invalidateRender()
+    }
+
+    fun setStabilizationCanvasMode(mode: StabilizationCanvasMode) {
+        if (_stabilizationCanvasMode.value == mode) return
+        _stabilizationCanvasMode.value = mode
+        clearStabilizationStatus()
+        invalidateRender()
+    }
+
+    fun setStabilizationCropOverflow(overflow: StabilizationCropOverflow) {
+        if (_stabilizationCropOverflow.value == overflow) return
+        _stabilizationCropOverflow.value = overflow
+        clearStabilizationStatus()
+        invalidateRender()
+    }
+
+    fun updateStabilizationStatus(text: String) {
+        _stabilizationStatus.postValue(text)
+    }
+
+    private fun clearStabilizationStatus() {
+        if (_stabilizationStatus.value?.isNotEmpty() == true) {
+            _stabilizationStatus.value = ""
+        }
     }
 
     fun setPreviewTransform(scale: Float, tx: Float, ty: Float) {
@@ -1258,6 +1622,106 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         triggerPreviewRefresh()
     }
 
+    /** Super Resolution output-scale CEILING (1..4). The scale policy may go lower. */
+    fun setMfsrMaxScale(value: Float) {
+        // Snap to the slider's integer steps: Material's Slider throws if it is
+        // handed a value that is not valueFrom + n*stepSize, and this can also be
+        // seeded from a stored session.
+        val safe = value.coerceIn(1f, 4f).roundToInt().toFloat()
+        if (_mfsrMaxScale.value == safe) return
+        _mfsrMaxScale.value = safe
+        invalidateRender()
+    }
+
+    fun setStarSkyBrightness(value: Int) {
+        val safe = value.coerceIn(0, 100)
+        if (_starSkyBrightness.value == safe) return
+        _starSkyBrightness.value = safe
+        invalidateRender()
+    }
+
+    fun setCleanGhostReject(enabled: Boolean) {
+        if (_cleanGhostReject.value == enabled) return
+        _cleanGhostReject.value = enabled
+        invalidateRender()
+    }
+
+    fun setCleanMatchBrightness(enabled: Boolean) {
+        if (_cleanMatchBrightness.value == enabled) return
+        _cleanMatchBrightness.value = enabled
+        invalidateRender()
+    }
+
+    fun setCleanDetail(value: Int) {
+        val safe = value.coerceIn(0, 100)
+        if (_cleanDetail.value == safe) return
+        _cleanDetail.value = safe
+        invalidateRender()
+    }
+
+    fun setCleanChromaDenoise(enabled: Boolean) {
+        if (_cleanChromaDenoise.value == enabled) return
+        _cleanChromaDenoise.value = enabled
+        invalidateRender()
+    }
+
+    fun setStarRepairHotPixels(enabled: Boolean) {
+        if (_starRepairHotPixels.value == enabled) return
+        _starRepairHotPixels.value = enabled
+        invalidateRender()
+    }
+
+    fun setStarRemoveSkyglow(enabled: Boolean) {
+        if (_starRemoveSkyglow.value == enabled) return
+        _starRemoveSkyglow.value = enabled
+        invalidateRender()
+    }
+
+    fun setStarDenoiseChroma(enabled: Boolean) {
+        if (_starDenoiseChroma.value == enabled) return
+        _starDenoiseChroma.value = enabled
+        invalidateRender()
+    }
+
+    fun setMfsrDetailEnhance(enabled: Boolean) {
+        if (_mfsrDetailEnhance.value == enabled) return
+        _mfsrDetailEnhance.value = enabled
+        invalidateRender()
+    }
+
+    fun setMotionExtractAbsolute(absolute: Boolean) {
+        if (_motionExtractAbsolute.value == absolute) return
+        _motionExtractAbsolute.value = absolute
+        invalidateRender()
+    }
+
+    fun setMotionExtractGain(value: Int) {
+        val safe = value.coerceIn(1, 4)
+        if (_motionExtractGain.value == safe) return
+        _motionExtractGain.value = safe
+        invalidateRender()
+    }
+
+    fun setLightTrailsAlign(
+        target: com.dan.timelapse.stabilization.LightTrailsAlignTarget
+    ) {
+        if (_lightTrailsAlign.value == target) return
+        _lightTrailsAlign.value = target
+        invalidateRender()
+    }
+
+    fun setHdrAlignBracket(enabled: Boolean) {
+        if (_hdrAlignBracket.value == enabled) return
+        _hdrAlignBracket.value = enabled
+        invalidateRender()
+    }
+
+    fun setMotionExtractAlign(enabled: Boolean) {
+        if (_motionExtractAlign.value == enabled) return
+        _motionExtractAlign.value = enabled
+        invalidateRender()
+    }
+
     private fun triggerPreviewRefresh() {
         _triggerPreviewRefresh.value = (_triggerPreviewRefresh.value ?: 0) + 1
     }
@@ -1300,10 +1764,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return suppressed
     }
 
-    fun setResolution(res: Int) { _resolution.value = res }
-    fun setEncodingH265(h265: Boolean) { _encodingH265.value = h265 }
-    fun setPreserveAudio(preserve: Boolean) { _preserveAudio.value = preserve }
-    fun setFileQuality(quality: Int) { _fileQuality.value = quality }
+    fun setResolution(res: Int) {
+        if (_resolution.value != res) {
+            _resolution.value = res
+            invalidateRender()
+        }
+    }
+
+    fun setEncodingH265(h265: Boolean) {
+        if (_encodingH265.value != h265) {
+            _encodingH265.value = h265
+            invalidateRender()
+        }
+    }
+
+    fun setPreserveAudio(preserve: Boolean) {
+        if (_preserveAudio.value != preserve) {
+            _preserveAudio.value = preserve
+            invalidateRender()
+        }
+    }
+
+    fun setFileQuality(quality: Int) {
+        if (_fileQuality.value != quality) {
+            _fileQuality.value = quality
+            invalidateRender()
+        }
+    }
+
     fun setOutputFps(fps: Int) { _outputFps.value = fps }
     fun setZoomToFill(zoom: Boolean) { 
         _isZoomToFill.value = zoom
@@ -1315,12 +1803,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _rotation.value = 0
         _cropRatio.value = CropRatio.SOURCE
         _transformState.value = TransformState()
+        invalidateRender()
     }
 
-    fun setProcessedVideo(uri: Uri?) { 
+    fun setProcessedVideo(uri: Uri?) {
         _processedVideoUri.value = uri
         if (uri != null) {
             _isSaveReady.value = true
+            // A video is only saveable as-is when it matches the current settings.
+            _isRenderValid.value = renderIsCurrent()
         }
     }
 
@@ -1399,10 +1890,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val input = framesInput.value
         val isRaw = (input as? ImagesFramesInput)?.hasRawFrames == true
         val isHighBit = input?.isHighBitDepth == true
+        val effect = _visualEffect.value ?: Effect.NONE
+        val highBitTrail = isHighBit &&
+            (effect == Effect.ENDLESS_LIGHTEST_PIXELS ||
+                (effect == Effect.LIGHTEST_PIXELS && _isEndless.value == true))
+        val starStack = effect == Effect.STAR_STACK
         return ImageFormatRules.resolve(
             _imageOutputFormat.value ?: ImageOutputFormat.AUTO,
             isRaw,
-            isHighBit
+            isHighBit,
+            preferTiffForHighBitTrail = highBitTrail,
+            preferTiffForStarStack = starStack
         )
     }
 
@@ -1519,7 +2017,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 lastCodec = _lastCodec.value?.fourCC ?: Codec.H264.fourCC,
                 trimStartMs = _trimStartMs.value ?: 0L,
                 trimEndMs = _trimEndMs.value ?: 0L,
-                autoSaveAfterRender = _autoSaveAfterRender.value ?: true,
+                // Default OFF: the field initializer, the prefs loader and the legacy
+                // loader all agree, so a fresh install never auto-saves a trial render.
+                autoSaveAfterRender = _autoSaveAfterRender.value ?: false,
                 isEndless = _isEndless.value ?: false,
                 frameBlending = _frameBlending.value ?: 10,
                 speed = _speed.value ?: 1,
@@ -1535,10 +2035,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 fileQuality = _fileQuality.value ?: 90,
                 fullResExport = isFullResExportEnabled.value ?: false,
                 blendBias = _blendBias.value ?: 50,
+                mfsrMaxScale = _mfsrMaxScale.value ?: 4f,
+                starSkyBrightness = _starSkyBrightness.value
+                    ?: com.dan.timelapse.deepsky.StarStackMath.DEFAULT_SKY_SLIDER,
                 isStabilized = _isStabilized.value ?: false,
                 alignToFirstFrame = _alignToFirstFrame.value ?: false,
-                stabilizationSmoothing = _stabilizationSmoothing.value ?: 60,
-                stabilizationZoom = _stabilizationZoom.value ?: 1.05f
+                stabilizationSmoothingMs = _stabilizationSmoothingMs.value
+                    ?: STABILIZATION_SMOOTHING_DEFAULT_MS,
+                stabilizationZoom = _stabilizationZoom.value ?: DEFAULT_CROP_ZOOM,
+                stabilizationTarget = (_stabilizationTarget.value
+                    ?: StabilizationTrackTarget.AUTO).name,
+                stabilizationInvertMask = _stabilizationInvertMask.value ?: false,
+                stabilizationReference = (_stabilizationReference.value
+                    ?: StabilizationReferenceFrame.FIRST).name,
+                stabilizationRoll = _stabilizationRoll.value ?: true,
+                stabilizationCanvasMode = (_stabilizationCanvasMode.value
+                    ?: StabilizationCanvasMode.CROP_TO_FILL).name,
+                stabilizationCropOverflow = (_stabilizationCropOverflow.value
+                    ?: StabilizationCropOverflow.EXPAND_CANVAS).name,
+                cleanGhostReject = _cleanGhostReject.value ?: true,
+                cleanMatchBrightness = _cleanMatchBrightness.value ?: true,
+                cleanDetail = _cleanDetail.value ?: 50,
+                cleanChromaDenoise = _cleanChromaDenoise.value ?: true,
+                starRepairHotPixels = _starRepairHotPixels.value ?: true,
+                starRemoveSkyglow = _starRemoveSkyglow.value ?: true,
+                starDenoiseChroma = _starDenoiseChroma.value ?: true,
+                mfsrDetailEnhance = _mfsrDetailEnhance.value ?: true,
+                motionExtractAbsolute = _motionExtractAbsolute.value ?: false,
+                motionExtractGain = _motionExtractGain.value ?: 1,
+                lightTrailsAlign = (_lightTrailsAlign.value
+                    ?: com.dan.timelapse.stabilization.LightTrailsAlignTarget.OFF).name,
+                hdrAlignBracket = _hdrAlignBracket.value ?: true,
+                motionExtractAlign = _motionExtractAlign.value ?: true
             )
 
             val json = sessionJson.encodeToString(state)
@@ -1594,7 +2122,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 try {
                     val state = sessionJson.decodeFromString<SessionState>(json)
                     // Use setValue since loadLastSession is always called from main thread
-                    _visualEffect.value = Effect.values().getOrElse(state.lastEffect) { Effect.NONE }
+                    val restored = Effect.values().getOrElse(state.lastEffect) { Effect.NONE }
+                    // A session written by an older build can carry an effect that is no
+                    // longer offered (Difference has no filter). Falling back here keeps
+                    // the picker field and the renderer in agreement.
+                    _visualEffect.value =
+                        if (Effect.UI_ORDER.contains(restored)) restored else Effect.LIGHTEST_PIXELS
                     _motionSampling.value = state.lastSampling
                     _rotation.value = state.lastRotation
                     _trimRange.value = Pair(state.trimStart, state.trimEnd)
@@ -1608,8 +2141,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _trimStartMs.value = state.trimStartMs
                     _trimEndMs.value = state.trimEndMs
                     _autoSaveAfterRender.value = state.autoSaveAfterRender
-                    _isEndless.value = false
+                    // Endless is a user setting the session exists to remember; it was
+                    // stored but hard-reset to false on every restore.
+                    _isEndless.value = state.isEndless && _visualEffect.value?.supportsEndless == true
                     _frameBlending.value = state.frameBlending
+                    _cleanGhostReject.value = state.cleanGhostReject
+                    _cleanMatchBrightness.value = state.cleanMatchBrightness
+                    _cleanDetail.value = state.cleanDetail.coerceIn(0, 100)
+                    _cleanChromaDenoise.value = state.cleanChromaDenoise
+                    _starRepairHotPixels.value = state.starRepairHotPixels
+                    _starRemoveSkyglow.value = state.starRemoveSkyglow
+                    _starDenoiseChroma.value = state.starDenoiseChroma
+                    _mfsrDetailEnhance.value = state.mfsrDetailEnhance
+                    _motionExtractAbsolute.value = state.motionExtractAbsolute
+                    _motionExtractGain.value = state.motionExtractGain.coerceIn(1, 4)
+                    _lightTrailsAlign.value = runCatching {
+                        com.dan.timelapse.stabilization.LightTrailsAlignTarget.valueOf(
+                            state.lightTrailsAlign
+                        )
+                    }.getOrDefault(com.dan.timelapse.stabilization.LightTrailsAlignTarget.OFF)
+                    _hdrAlignBracket.value = state.hdrAlignBracket
+                    _motionExtractAlign.value = state.motionExtractAlign
                     _speed.value = state.speed
                     _resolution.value = state.resolution
                     _encodingH265.value = state.encodingH265
@@ -1618,10 +2170,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _fileQuality.value = state.fileQuality
                     isFullResExportEnabled.value = state.fullResExport
                     _blendBias.value = state.blendBias
+                    _mfsrMaxScale.value = state.mfsrMaxScale.coerceIn(1f, 4f)
+                    _starSkyBrightness.value = state.starSkyBrightness.coerceIn(0, 100)
                     _isStabilized.value = state.isStabilized
                     _alignToFirstFrame.value = state.alignToFirstFrame
-                    _stabilizationSmoothing.value = state.stabilizationSmoothing.coerceIn(5, 200)
-                    _stabilizationZoom.value = state.stabilizationZoom.coerceIn(1.0f, 1.1f)
+                    _stabilizationSmoothingMs.value = state.stabilizationSmoothingMs.coerceIn(
+                        STABILIZATION_SMOOTHING_MIN_MS,
+                        STABILIZATION_SMOOTHING_MAX_MS
+                    )
+                    _stabilizationZoom.value =
+                        state.stabilizationZoom.coerceIn(1.0f, MAX_AUTO_CROP_ZOOM.toFloat())
+                    _stabilizationTarget.value = runCatching {
+                        StabilizationTrackTarget.valueOf(state.stabilizationTarget)
+                    }.getOrDefault(StabilizationTrackTarget.AUTO)
+                    _stabilizationInvertMask.value = state.stabilizationInvertMask
+                    _stabilizationReference.value = runCatching {
+                        StabilizationReferenceFrame.valueOf(state.stabilizationReference)
+                    }.getOrDefault(StabilizationReferenceFrame.FIRST)
+                    _stabilizationRoll.value = state.stabilizationRoll
+                    _stabilizationCanvasMode.value = runCatching {
+                        StabilizationCanvasMode.valueOf(state.stabilizationCanvasMode)
+                    }.getOrDefault(StabilizationCanvasMode.CROP_TO_FILL)
+                    _stabilizationCropOverflow.value = runCatching {
+                        StabilizationCropOverflow.valueOf(state.stabilizationCropOverflow)
+                    }.getOrDefault(StabilizationCropOverflow.EXPAND_CANVAS)
+                    clearStabilizationStatus()
                     _previewTransform.value = PreviewTransformState(state.zoomScale, state.panX, state.panY)
                     // Sync trim ms and frame-index values for audio muxing
                     setTrimRange(state.trimStart, state.trimEnd)
@@ -1736,7 +2309,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             org.opencv.core.Scalar(255.0), 
             -1
         )
-        _firstFrameMask.postValue(currentMask)
+        setFirstFrameMask(currentMask)
     }
 
     @Volatile

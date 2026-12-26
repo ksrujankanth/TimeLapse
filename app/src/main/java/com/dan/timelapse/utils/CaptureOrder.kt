@@ -1,9 +1,8 @@
 package com.dan.timelapse.utils
 
-import android.content.Context
-import android.net.Uri
 import android.util.Log
 import androidx.exifinterface.media.ExifInterface
+import kotlinx.coroutines.CancellationException
 import java.text.SimpleDateFormat
 import java.util.Locale
 
@@ -14,35 +13,53 @@ import java.util.Locale
  * multi-select arrived in picker order. That made the rendered video and any
  * frame export disagree with capture order. This applies the folder rule to a
  * multi-select: earliest first, latest last, name as the deterministic tie-break.
+ *
+ * It takes the already-resolved [UriFile]s so the display name the caller already
+ * queried is reused for the tie-break. The previous version took raw URIs and ran
+ * its own DISPLAY_NAME query per file, which the caller then repeated through
+ * `UriFile.fromSingleUri` — three provider round trips per image before the probe
+ * even started.
  */
 object CaptureOrder {
 
     private const val TAG = "CaptureOrder"
     private const val EXIF_DATE = "yyyy:MM:dd HH:mm:ss"
 
-    fun sortByCaptureDate(context: Context, uris: List<Uri>): List<Uri> {
-        if (uris.size <= 1) return uris
-        val keyed = uris.map { uri ->
-            Triple(uri, captureTime(context, uri), displayName(context, uri))
+    /**
+     * Sort by capture time, reporting each EXIF read through [onProgress].
+     *
+     * [onProgress] is called with the index being read and the total; it runs on
+     * the calling (IO) thread, so callers that touch UI must post.
+     */
+    fun sortByCaptureDate(
+        files: List<UriFile>,
+        onProgress: (Int, Int) -> Unit = { _, _ -> },
+        cancelCheck: (() -> Boolean)? = null
+    ): List<UriFile> {
+        if (files.size <= 1) return files
+        val keyed = files.mapIndexed { index, file ->
+            if (cancelCheck?.invoke() == true) {
+                throw CancellationException("Capture-date sort cancelled")
+            }
+            onProgress(index, files.size)
+            Triple(file, captureTime(file), file.name)
         }
         return keyed.sortedWith(
-            compareBy<Triple<Uri, Long, String>> { it.second }
+            compareBy<Triple<UriFile, Long, String>> { it.second }
                 .thenComparator { a, b -> NaturalOrder.compare(a.third, b.third) }
         ).map { it.first }
     }
 
-    private fun captureTime(context: Context, uri: Uri): Long {
-        val fileDate = try {
-            context.contentResolver.query(
-                uri, arrayOf("date_modified"), null, null, null
-            )?.use { c ->
-                if (c.moveToFirst()) c.getLong(0) * 1000L else 0L
-            } ?: 0L
-        } catch (e: Exception) {
-            0L
-        }
+    /**
+     * EXIF capture time, falling back to the file date.
+     *
+     * EXIF is tried FIRST, because for a real camera it is the answer and the
+     * `date_modified` query is then skipped entirely. The old order paid that
+     * content query for every file even when EXIF succeeded.
+     */
+    private fun captureTime(file: UriFile): Long {
         val exifDate = try {
-            context.contentResolver.openInputStream(uri)?.use { stream ->
+            file.context.contentResolver.openInputStream(file.uri)?.use { stream ->
                 val exif = ExifInterface(stream)
                 val value = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
                     ?: exif.getAttribute(ExifInterface.TAG_DATETIME)
@@ -51,19 +68,19 @@ object CaptureOrder {
                 }
             } ?: 0L
         } catch (e: Exception) {
-            Log.w(TAG, "Could not read EXIF date for $uri", e)
+            Log.w(TAG, "Could not read EXIF date for ${file.uri}", e)
             0L
         }
-        // EXIF capture time wins; the file date only fills the gaps.
-        return if (exifDate > 0L) exifDate else fileDate
-    }
+        if (exifDate > 0L) return exifDate
 
-    private fun displayName(context: Context, uri: Uri): String =
-        try {
-            context.contentResolver.query(
-                uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null
-            )?.use { c -> if (c.moveToFirst()) c.getString(0) ?: "" else "" } ?: ""
+        return try {
+            file.context.contentResolver.query(
+                file.uri, arrayOf("date_modified"), null, null, null
+            )?.use { c ->
+                if (c.moveToFirst()) c.getLong(0) * 1000L else 0L
+            } ?: 0L
         } catch (e: Exception) {
-            ""
+            0L
         }
+    }
 }

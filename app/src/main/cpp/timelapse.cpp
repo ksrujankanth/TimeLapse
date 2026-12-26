@@ -192,6 +192,79 @@ Java_com_dan_timelapse_images_ImageTools_00024Companion_calculateMedianFrameNati
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_dan_timelapse_images_ImageTools_00024Companion_calculateMedianFrameMaskedNative(
+    JNIEnv* env, jobject, jlongArray sourceFramesAddrs_jarray,
+    jlongArray masksAddrs_jarray, jlong outputFrameAddr) {
+    if (sourceFramesAddrs_jarray == nullptr || masksAddrs_jarray == nullptr ||
+        outputFrameAddr == 0) return;
+    jsize frameCount = env->GetArrayLength(sourceFramesAddrs_jarray);
+    if (frameCount <= 0 || env->GetArrayLength(masksAddrs_jarray) != frameCount) return;
+
+    jlong* sourceAddrs = env->GetLongArrayElements(sourceFramesAddrs_jarray, nullptr);
+    jlong* maskAddrs = env->GetLongArrayElements(masksAddrs_jarray, nullptr);
+    std::vector<cv::Mat> sourceFrames;
+    std::vector<const cv::Mat*> sourceMasks(frameCount, nullptr);
+    for (jsize i = 0; i < frameCount; ++i) {
+        sourceFrames.push_back(*(cv::Mat*)sourceAddrs[i]);
+        if (maskAddrs[i] != 0) {
+            const cv::Mat* m = (const cv::Mat*)maskAddrs[i];
+            if (!m->empty() && m->size() == sourceFrames.back().size() &&
+                m->type() == CV_8UC1) {
+                sourceMasks[i] = m;
+            }
+        }
+    }
+    env->ReleaseLongArrayElements(sourceFramesAddrs_jarray, sourceAddrs, JNI_ABORT);
+    env->ReleaseLongArrayElements(masksAddrs_jarray, maskAddrs, JNI_ABORT);
+
+    cv::Mat& outputFrame = *(cv::Mat*)outputFrameAddr;
+    if (outputFrame.empty() || outputFrame.size() != sourceFrames[0].size() ||
+        outputFrame.type() != sourceFrames[0].type()) {
+        outputFrame.create(sourceFrames[0].size(), sourceFrames[0].type());
+    }
+
+    const int rows = outputFrame.rows;
+    const int cols = outputFrame.cols;
+    std::vector<uint8_t> values(frameCount);
+    for (int y = 0; y < rows; ++y) {
+        cv::Vec3b* dst = outputFrame.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < cols; ++x) {
+            int valid = 0;
+            for (jsize i = 0; i < frameCount; ++i) {
+                const cv::Mat* mask = sourceMasks[i];
+                if (mask != nullptr && mask->at<uchar>(y, x) == 0) continue;
+                ++valid;
+            }
+            if (valid == 0) {
+                dst[x] = cv::Vec3b(0, 0, 0);
+                continue;
+            }
+            cv::Vec3b out;
+            for (int ch = 0; ch < 3; ++ch) {
+                int k = 0;
+                for (jsize i = 0; i < frameCount; ++i) {
+                    const cv::Mat* mask = sourceMasks[i];
+                    if (mask != nullptr && mask->at<uchar>(y, x) == 0) continue;
+                    values[k++] = sourceFrames[i].at<cv::Vec3b>(y, x)[ch];
+                }
+                const int medianIndex = valid / 2;
+                std::nth_element(values.begin(), values.begin() + medianIndex,
+                                 values.begin() + valid);
+                uint8_t m = values[medianIndex];
+                if (valid % 2 == 0) {
+                    std::nth_element(values.begin(), values.begin() + medianIndex - 1,
+                                     values.begin() + valid);
+                    m = (uint8_t)((static_cast<int>(values[medianIndex - 1]) +
+                                   static_cast<int>(m)) / 2);
+                }
+                out[ch] = m;
+            }
+            dst[x] = out;
+        }
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_dan_timelapse_images_ImageTools_00024Companion_accumulateMedianNative(JNIEnv* env, jobject, jlong medianAddr, jlong frameAddr) {
     cv::Mat& median = *(cv::Mat*)medianAddr;
     cv::Mat& frame = *(cv::Mat*)frameAddr;

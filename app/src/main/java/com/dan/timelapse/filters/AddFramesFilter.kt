@@ -25,4 +25,15 @@ class AddFramesFilter(size: Int, nextConsumer: FramesConsumer)
 
         next(index, sum)
     }
+
+    override fun consumeMasked(
+        index: Int,
+        removedFrame: Mat,
+        removedMask: Mat?,
+        frames: List<Mat>,
+        masks: List<Mat?>
+    ) {
+        MaskedStackOps.addMaskedFrames(frames, masks, sum)
+        next(index, sum)
+    }
 }

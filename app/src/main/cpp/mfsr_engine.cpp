@@ -41,7 +41,7 @@ inline void deposit(cv::Mat& sum, cv::Mat& cnt, int x, int y, float w,
 MFSREngineV2::MFSREngineV2()
     : scaleFactor_(2.0f), hrCols_(0), hrRows_(0), anchorSharpness_(0.0),
       anchorGradMedian_(1.0f), sourceHalo_(-1.0f),
-      ransacThreshold_(2.0f), sigmaClipMultiplier_(2.0f),
+      ransacThreshold_(2.0f),
       motionThresh_(12.0f),
       holeCount_(0), accumulatedFrames_(0), meanDensity_(0.0),
       motionRejectedSamples_(0) {
@@ -123,6 +123,7 @@ void MFSREngineV2::init(const Mat& anchor, float scale) {
 
     hrCols_ = (int)std::lround(anchor.cols * (double)scaleFactor_);
     hrRows_ = (int)std::lround(anchor.rows * (double)scaleFactor_);
+    canvasTransform_ = Mat::eye(2, 3, CV_32F);
 
     storedTransforms_.clear();
     storedWeights_.clear();
@@ -144,19 +145,12 @@ void MFSREngineV2::init(const Mat& anchor, float scale) {
               anchorKeypoints_.size(), anchorSharpness_, anchorGradMedian_);
 }
 
-void MFSREngineV2::setSceneStats(double medianMse, double p90Mse, double spread, double medianBrightness) {
-    if (spread < 1.5) { ransacThreshold_ = 1.5f; sigmaClipMultiplier_ = 2.0f; }
-    else if (spread > 2.5) { ransacThreshold_ = 3.0f; sigmaClipMultiplier_ = 2.5f; }
-    else { ransacThreshold_ = 2.0f; sigmaClipMultiplier_ = 2.0f; }
+void MFSREngineV2::setSceneStats(double spread) {
+    if (spread < 1.5) { ransacThreshold_ = 1.5f; }
+    else if (spread > 2.5) { ransacThreshold_ = 3.0f; }
+    else { ransacThreshold_ = 2.0f; }
 
-    // Low light: relax the (future) robust-fusion threshold. Kept for telemetry parity.
-    if (medianBrightness < 60.0) {
-        float dark = (float)(1.0 - medianBrightness / 60.0);
-        sigmaClipMultiplier_ = std::min(sigmaClipMultiplier_ + dark * 1.5f, 4.0f);
-    }
-
-    MFSR_LOGI("Scene: spread=%.2f brightness=%.0f -> ransac=%.1f sigma=%.1f",
-              spread, medianBrightness, ransacThreshold_, sigmaClipMultiplier_);
+    MFSR_LOGI("Scene: spread=%.2f -> ransac=%.1f", spread, ransacThreshold_);
 }
 
 // ============================================================================
@@ -798,6 +792,37 @@ void MFSREngineV2::setRenderScale(float s) {
     MFSR_LOGI("Render scale -> %.2fx (%dx%d)", s, hrCols_, hrRows_);
 }
 
+std::vector<float> MFSREngineV2::storedTransforms() const {
+    std::vector<float> out;
+    out.reserve(storedTransforms_.size() * 6);
+    for (const auto& m : storedTransforms_) {
+        if (m.empty() || m.rows < 2 || m.cols < 3) continue;
+        for (int r = 0; r < 2; r++) {
+            for (int c = 0; c < 3; c++) out.push_back(m.at<float>(r, c));
+        }
+    }
+    return out;
+}
+
+void MFSREngineV2::setCanvasTransform(const cv::Mat& affine, int outCols, int outRows) {
+    if (!accumSum_.empty()) {
+        MFSR_LOGW("setCanvasTransform ignored: accumulation already allocated");
+        return;
+    }
+    if (affine.rows == 2 && affine.cols == 3 && outCols > 0 && outRows > 0) {
+        affine.convertTo(canvasTransform_, CV_32F);
+        hrCols_ = outCols;
+        hrRows_ = outRows;
+    } else {
+        canvasTransform_ = cv::Mat::eye(2, 3, CV_32F);
+        if (!anchorRGB_.empty()) {
+            hrCols_ = (int)std::lround(anchorRGB_.cols * (double)scaleFactor_);
+            hrRows_ = (int)std::lround(anchorRGB_.rows * (double)scaleFactor_);
+        }
+    }
+    MFSR_LOGI("Canvas transform -> output %dx%d", hrCols_, hrRows_);
+}
+
 void MFSREngineV2::initAccumulation() {
     accumSum_.create(hrRows_, hrCols_, CV_32FC3);
     accumSum_.setTo(Scalar(0, 0, 0));
@@ -900,16 +925,30 @@ void MFSREngineV2::splatFrame(const Mat& frame, const Mat& affine, float weight,
     else rgb.convertTo(rgbf, CV_32F);
 
     const float s = scaleFactor_;
-    const float a = s * affine.at<float>(0, 0);
-    const float b = s * affine.at<float>(0, 1);
-    const float tx = s * affine.at<float>(0, 2);
-    const float c = s * affine.at<float>(1, 0);
-    const float d = s * affine.at<float>(1, 1);
-    const float ty = s * affine.at<float>(1, 2);
+    // Compose the canvas policy (1x anchor -> output) with this frame's
+    // alignment (frame -> anchor), then scale to HR pixels.
+    const Mat C = canvasTransform_.empty() ? Mat::eye(2, 3, CV_32F) : canvasTransform_;
+    const float c00 = C.at<float>(0, 0), c01 = C.at<float>(0, 1), c02 = C.at<float>(0, 2);
+    const float c10 = C.at<float>(1, 0), c11 = C.at<float>(1, 1), c12 = C.at<float>(1, 2);
+    const float w00 = affine.at<float>(0, 0), w01 = affine.at<float>(0, 1), w02 = affine.at<float>(0, 2);
+    const float w10 = affine.at<float>(1, 0), w11 = affine.at<float>(1, 1), w12 = affine.at<float>(1, 2);
+    const float m00 = c00 * w00 + c01 * w10;
+    const float m01 = c00 * w01 + c01 * w11;
+    const float m02 = c00 * w02 + c01 * w12 + c02;
+    const float m10 = c10 * w00 + c11 * w10;
+    const float m11 = c10 * w01 + c11 * w11;
+    const float m12 = c10 * w02 + c11 * w12 + c12;
+    const float a = s * m00;
+    const float b = s * m01;
+    const float tx = s * m02;
+    const float c = s * m10;
+    const float d = s * m11;
+    const float ty = s * m12;
 
     // 1x-space affine, used to look up the anchor for motion rejection.
-    const float l00 = affine.at<float>(0, 0), l01 = affine.at<float>(0, 1), l02 = affine.at<float>(0, 2);
-    const float l10 = affine.at<float>(1, 0), l11 = affine.at<float>(1, 1), l12 = affine.at<float>(1, 2);
+    // Motion rejection is defined in anchor coordinates, not canvas coordinates.
+    const float l00 = w00, l01 = w01, l02 = w02;
+    const float l10 = w10, l11 = w11, l12 = w12;
     const bool canCheckMotion = motionReject && !anchorRGB_.empty();
     const int acw = anchorRGB_.cols, ach = anchorRGB_.rows;
 
@@ -1118,6 +1157,10 @@ void MFSREngineV2::sharpenBanded(Mat& bgr, float amountA, float amountB) {
 
 void MFSREngineV2::detailEnhance(Mat& bgr) {
     if (bgr.empty()) return;
+    if (!detailEnabled_) {
+        MFSR_LOGI("Detail enhancement disabled by user");
+        return;
+    }
 
     if (bgr.depth() == CV_16U) {
         // True 16-bit fusion: sharpen in 8-bit space (every threshold in this
@@ -1211,6 +1254,50 @@ void MFSREngineV2::detailEnhance(Mat& bgr) {
     sharpenBanded(bgr, amountA, amountB);
 }
 
+void MFSREngineV2::anchorFallback(cv::Mat& output) {
+    const bool haveAnchor = !anchorRGB_.empty();
+    if (!haveAnchor) {
+        output.create(std::max(1, hrRows_), std::max(1, hrCols_), CV_8UC3);
+        output.setTo(Scalar(0));
+        return;
+    }
+    if (hrCols_ <= 0 || hrRows_ <= 0) {
+        hrCols_ = (int)std::lround(anchorRGB_.cols * (double)scaleFactor_);
+        hrRows_ = (int)std::lround(anchorRGB_.rows * (double)scaleFactor_);
+    }
+    const bool identity = canvasTransform_.empty() ||
+        (std::fabs(canvasTransform_.at<float>(0, 0) - 1.0f) < 1e-6f &&
+         std::fabs(canvasTransform_.at<float>(0, 1)) < 1e-6f &&
+         std::fabs(canvasTransform_.at<float>(0, 2)) < 1e-4f &&
+         std::fabs(canvasTransform_.at<float>(1, 0)) < 1e-6f &&
+         std::fabs(canvasTransform_.at<float>(1, 1) - 1.0f) < 1e-6f &&
+         std::fabs(canvasTransform_.at<float>(1, 2)) < 1e-4f);
+    try {
+        if (identity) {
+            resize(anchorRGB_, output, Size(hrCols_, hrRows_), 0, 0, INTER_CUBIC);
+        } else {
+            Mat m(2, 3, CV_64F);
+            for (int r = 0; r < 2; r++) {
+                for (int c = 0; c < 3; c++) {
+                    m.at<double>(r, c) = canvasTransform_.at<float>(r, c) * (double)scaleFactor_;
+                }
+            }
+            warpAffine(anchorRGB_, output, m, Size(hrCols_, hrRows_),
+                       INTER_CUBIC, BORDER_CONSTANT, Scalar(0));
+        }
+        cvtColor(output, output, COLOR_RGB2BGR);
+        detailEnhance(output);
+    } catch (const cv::Exception& e) {
+        MFSR_LOGE("anchorFallback failed (%s)", e.what());
+        output.create(std::max(1, hrRows_), std::max(1, hrCols_), CV_8UC3);
+        output.setTo(Scalar(0));
+    } catch (...) {
+        MFSR_LOGE("anchorFallback failed (unknown)");
+        output.create(std::max(1, hrRows_), std::max(1, hrCols_), CV_8UC3);
+        output.setTo(Scalar(0));
+    }
+}
+
 void MFSREngineV2::finalize(cv::Mat& output) {
     if (accumSum_.empty() || accumCount_.empty()) {
         // No accumulation (initAccumulation threw, e.g. OOM on the 64 MP grid, or no
@@ -1219,24 +1306,7 @@ void MFSREngineV2::finalize(cv::Mat& output) {
         // JPEG while reporting success. Degrade to the anchor instead, like every
         // other failure path in this function.
         MFSR_LOGE("finalize: no accumulation data — anchor bicubic fallback");
-        if (!anchorRGB_.empty()) {
-            if (hrRows_ <= 0 || hrCols_ <= 0) {
-                hrCols_ = (int)std::lround(anchorRGB_.cols * (double)scaleFactor_);
-                hrRows_ = (int)std::lround(anchorRGB_.rows * (double)scaleFactor_);
-            }
-            try {
-                resize(anchorRGB_, output, Size(hrCols_, hrRows_), 0, 0, INTER_CUBIC);
-                cvtColor(output, output, COLOR_RGB2BGR);
-                detailEnhance(output);
-                return;
-            } catch (const cv::Exception& e) {
-                MFSR_LOGE("finalize: anchor fallback failed (%s)", e.what());
-            } catch (...) {
-                MFSR_LOGE("finalize: anchor fallback failed (unknown)");
-            }
-        }
-        output.create(hrRows_, hrCols_, CV_8UC3);
-        output.setTo(Scalar(0));
+        anchorFallback(output);
         return;
     }
 
@@ -1246,9 +1316,7 @@ void MFSREngineV2::finalize(cv::Mat& output) {
     // upscale is cleaner and faster than splat + density compensation.
     if (accumulatedFrames_ <= 1) {
         MFSR_LOGW("finalize: anchor-only — using bicubic upscale");
-        resize(anchorRGB_, output, Size(hrCols_, hrRows_), 0, 0, INTER_CUBIC);
-        cvtColor(output, output, COLOR_RGB2BGR);
-        detailEnhance(output);
+        anchorFallback(output);
         return;
     }
 
@@ -1260,9 +1328,7 @@ void MFSREngineV2::finalize(cv::Mat& output) {
     // wiped out by gating or a degenerate warp). Never emit a black image.
     if (meanDensity_ < 0.01) {
         MFSR_LOGW("finalize: density %.4f too low — falling back to bicubic anchor", meanDensity_);
-        resize(anchorRGB_, output, Size(hrCols_, hrRows_), 0, 0, INTER_CUBIC);
-        cvtColor(output, output, COLOR_RGB2BGR);
-        detailEnhance(output);
+        anchorFallback(output);
         return;
     }
 
@@ -1288,14 +1354,10 @@ void MFSREngineV2::finalize(cv::Mat& output) {
         // JNI wrapper, which left the caller's output Mat empty and the app saved
         // a 292 KB black JPEG. Fall back to the anchor at render scale instead.
         MFSR_LOGE("finalize failed (%s) — anchor bicubic fallback", e.what());
-        resize(anchorRGB_, output, Size(hrCols_, hrRows_), 0, 0, INTER_CUBIC);
-        cvtColor(output, output, COLOR_RGB2BGR);
-        detailEnhance(output);
+        anchorFallback(output);
     } catch (...) {
         MFSR_LOGE("finalize failed (unknown) — anchor bicubic fallback");
-        resize(anchorRGB_, output, Size(hrCols_, hrRows_), 0, 0, INTER_CUBIC);
-        cvtColor(output, output, COLOR_RGB2BGR);
-        detailEnhance(output);
+        anchorFallback(output);
     }
 }
 

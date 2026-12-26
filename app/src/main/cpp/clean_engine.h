@@ -43,6 +43,21 @@ public:
 
     void setChromaStrength(float h) { chromaH_ = h; }
     void setToneEnabled(bool on) { toneOn_ = on; }
+    void setGhostRejectEnabled(bool on) { ghostReject_ = on; }
+    void setMatchBrightness(bool on) { matchBrightness_ = on; }
+    void setDetailAmount(float amount) {
+        sharpAmount_ = amount < 0.0f ? 0.0f : (amount > 1.0f ? 1.0f : amount);
+    }
+    void setChromaEnabled(bool on) { chromaDenoise_ = on; }
+
+    /**
+     * Output canvas policy computed by StackCanvasMath after pass 1.
+     * affine maps anchor/reference 1x coordinates -> canvas coordinates; the
+     * output Mat is outWidth x outHeight. Identity/full frame is the default.
+     */
+    void setCanvasTransform(const cv::Mat& affine, int outWidth, int outHeight);
+    /** Accepted frame -> anchor transforms, 6 floats each (row-major 2x3). */
+    std::vector<float> acceptedTransforms() const;
 
 private:
     struct Rec {
@@ -55,6 +70,8 @@ private:
     static cv::Mat toRgb8(const cv::Mat& in);
     static cv::Mat grayHalfOf(const cv::Mat& rgb);
     static void buildLut(std::vector<float>& lut);
+    void ensureCanvasPrepared();
+    void resetCanvasCaches();
 
     cv::Mat anchorRGB_;        // CV_8UC3
     cv::Mat anchorHalfGray_;   // CV_8UC1, half size
@@ -74,10 +91,22 @@ private:
     cv::Mat wsum_;                    // CV_32FC1
     std::vector<float> lut_;          // 256 entries: sRGB code -> linear 0..1
 
+    // Canvas policy (applied in pass 2). Defaults to the anchor frame at 1x.
+    cv::Mat canvasTransform_;         // 2x3 CV_32F, anchor -> canvas
+    int canvasW_ = 0;
+    int canvasH_ = 0;
+    cv::Mat anchorCanvas_;            // CV_8UC3 anchor warped to the canvas
+    cv::Mat anchorMask_;              // CV_8UC1 255 where the anchor covers
+    bool canvasPrepared_ = false;
+
     float sigma_ = 4.0f;
     float c_ = 32.0f;
     float chromaH_ = 6.0f;
     bool toneOn_ = false;
+    bool ghostReject_ = true;
+    bool matchBrightness_ = true;
+    float sharpAmount_ = 0.5f;
+    bool chromaDenoise_ = true;
     int accepted_ = 0;
     int accumulated_ = 0;
     std::string err_;

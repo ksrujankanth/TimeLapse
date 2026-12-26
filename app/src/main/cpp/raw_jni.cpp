@@ -93,7 +93,8 @@ Java_com_dan_timelapse_raw_RawDecoder_nativeProbe(
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_dan_timelapse_raw_RawDecoder_nativeDecode(
         JNIEnv* env, jobject, jstring path, jlong matAddr,
-        jboolean keepDepth16, jboolean halfSize) {
+        jboolean keepDepth16, jboolean halfSize, jboolean fixedExposure,
+        jboolean linear) {
     const std::string file = jstringToUtf8(env, path);
     if (file.empty()) return makeError(env, "empty path");
     auto* out = reinterpret_cast<cv::Mat*>(matAddr);
@@ -107,10 +108,42 @@ Java_com_dan_timelapse_raw_RawDecoder_nativeDecode(
         raw.imgdata.params.use_camera_wb = 1;     // as-shot white balance
         raw.imgdata.params.use_auto_wb = 0;
         raw.imgdata.params.user_qual = 3;         // AHD
-        raw.imgdata.params.no_auto_bright = 0;
+        // Fixed exposure is for the 16-bit Light Trails sequence stack: per-frame
+        // auto-bright would scale each RAW by its own histogram, so a hazy frame and
+        // a dark frame would no longer be on the same scale and the max stack would
+        // favour whichever was brightened most. White balance remains as-shot; lock
+        // WB in the camera app when shooting a sequence.
+        raw.imgdata.params.no_auto_bright = fixedExposure ? 1 : 0;
         raw.imgdata.params.auto_bright_thr = 0.01f;
         raw.imgdata.params.half_size = halfSize ? 1 : 0;
         raw.imgdata.params.user_flip = -1;        // follow the file's orientation
+        // Deep-sky star stack: true linear light, in CAMERA colour space. The
+        // default sRGB gamma curve (and per-frame auto-bright) bakes a grey
+        // pedestal into the stack, but the bigger problem is that the camera WB
+        // gains (~1.8-2.8x on R/B) and the camera-to-sRGB matrix (negative
+        // off-diagonal terms) are applied BEFORE stacking. That multiplies
+        // single-frame sensor noise by ~2-3x and turns one-channel warm pixels
+        // into saturated RGB speckle. Stack camera RGB with unit gain, then
+        // apply the WB gains and rgb_cam once to the finished stack
+        // (RawDecoder.colorInfo / StarStackStages.applyCameraColor).
+        if (linear) {
+            raw.imgdata.params.output_color = 0;   // camera RGB, no colour matrix
+            raw.imgdata.params.use_camera_wb = 0;  // no pre-stack WB gains
+            raw.imgdata.params.use_auto_wb = 0;
+            raw.imgdata.params.user_mul[0] = 1.0f;
+            raw.imgdata.params.user_mul[1] = 1.0f;
+            raw.imgdata.params.user_mul[2] = 1.0f;
+            raw.imgdata.params.user_mul[3] = 1.0f;
+            // 0 = clip at the white level. 1/2 reconstruct clipped channels by
+            // blending, which amplifies noise across the frame.
+            raw.imgdata.params.highlight = 0;
+            // No LibRaw denoiser: it would alter pixel statistics per frame and
+            // bias the outlier rejection thresholds.
+            raw.imgdata.params.fbdd_noiserd = 0;
+            raw.imgdata.params.gamm[0] = 1.0;
+            raw.imgdata.params.gamm[1] = 1.0;
+            raw.imgdata.params.no_auto_bright = 1;
+        }
 
         int rc = raw.open_file(file.c_str());
         if (rc != LIBRAW_SUCCESS) {
@@ -147,8 +180,9 @@ Java_com_dan_timelapse_raw_RawDecoder_nativeDecode(
             return makeError(env, std::string("copy_mem_image: ") + librawError(copyRc));
         }
 
-        RAW_LOGI("decode: %s -> %dx%d %d-bit %dch half=%d make=%s model=%s",
+        RAW_LOGI("decode: %s -> %dx%d %d-bit %dch half=%d fixed_exp=%d make=%s model=%s",
                  file.c_str(), width, height, bps, colors, halfSize ? 1 : 0,
+                 fixedExposure ? 1 : 0,
                  raw.imgdata.idata.make, raw.imgdata.idata.model);
         return nullptr;
     } catch (const std::exception& e) {
@@ -158,6 +192,47 @@ Java_com_dan_timelapse_raw_RawDecoder_nativeDecode(
         RAW_LOGE("decode: unknown exception for %s", file.c_str());
         return makeError(env, "unknown exception");
     }
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_dan_timelapse_raw_RawDecoder_nativeColorInfo(
+        JNIEnv* env, jobject, jstring path) {
+    const std::string file = jstringToUtf8(env, path);
+    if (file.empty()) return nullptr;
+
+    try {
+        LibRaw processor;
+        int rc = processor.open_file(file.c_str());
+        if (rc != LIBRAW_SUCCESS) {
+            RAW_LOGW("colorInfo: open_file(%s) failed: %s",
+                     file.c_str(), librawError(rc));
+            return nullptr;
+        }
+        // cam_mul comes from the DNG AsShotNeutral tag; rgb_cam is the
+        // camera->linear-sRGB matrix built by cam_xyz_coeff() during open_file.
+        float values[13];
+        for (int c = 0; c < 4; c++) {
+            values[c] = processor.imgdata.color.cam_mul[c];
+        }
+        for (int i = 0; i < 3; i++) {
+            for (int j = 0; j < 3; j++) {
+                values[4 + i * 3 + j] = processor.imgdata.color.rgb_cam[i][j];
+            }
+        }
+        jfloatArray out = env->NewFloatArray(13);
+        if (out != nullptr) env->SetFloatArrayRegion(out, 0, 13, values);
+        RAW_LOGI("colorInfo: %s cam_mul=%.3f/%.3f/%.3f rgb_cam=%.3f,%.3f,%.3f;%.3f,%.3f,%.3f;%.3f,%.3f,%.3f",
+                 file.c_str(), values[0], values[1], values[2],
+                 values[4], values[5], values[6],
+                 values[7], values[8], values[9],
+                 values[10], values[11], values[12]);
+        return out;
+    } catch (const std::exception& e) {
+        RAW_LOGE("colorInfo: exception for %s: %s", file.c_str(), e.what());
+    } catch (...) {
+        RAW_LOGE("colorInfo: unknown exception for %s", file.c_str());
+    }
+    return nullptr;
 }
 
 extern "C" JNIEXPORT jstring JNICALL

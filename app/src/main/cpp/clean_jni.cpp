@@ -115,3 +115,48 @@ Java_com_dan_timelapse_clean_CleanNative_getTukeyScale(
     auto* engine = reinterpret_cast<CleanEngine*>(engineAddr);
     return engine ? engine->tukeyScale() : 0.0f;
 }
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_dan_timelapse_clean_CleanNative_getAcceptedTransforms(
+    JNIEnv* env, jobject, jlong engineAddr) {
+    auto* engine = reinterpret_cast<CleanEngine*>(engineAddr);
+    if (!engine) return env->NewFloatArray(0);
+    const auto values = engine->acceptedTransforms();
+    jfloatArray arr = env->NewFloatArray((jsize)values.size());
+    if (arr && !values.empty()) {
+        env->SetFloatArrayRegion(arr, 0, (jsize)values.size(), values.data());
+    }
+    return arr;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_dan_timelapse_clean_CleanNative_setCanvasTransform(
+    JNIEnv* env, jobject, jlong engineAddr, jfloatArray affineArray,
+    jint outWidth, jint outHeight) {
+    if (clearPending(env)) return JNI_FALSE;
+    auto* engine = reinterpret_cast<CleanEngine*>(engineAddr);
+    if (!engine || !affineArray || env->GetArrayLength(affineArray) != 6) return JNI_FALSE;
+    try {
+        jfloat values[6];
+        env->GetFloatArrayRegion(affineArray, 0, 6, values);
+        cv::Mat m(2, 3, CV_32F);
+        for (int i = 0; i < 6; i++) m.at<float>(i / 3, i % 3) = values[i];
+        engine->setCanvasTransform(m, (int)outWidth, (int)outHeight);
+        return JNI_TRUE;
+    } catch (...) {
+        return JNI_FALSE;
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_dan_timelapse_clean_CleanNative_setOptions(
+    JNIEnv* env, jobject, jlong engineAddr, jboolean ghostReject,
+    jboolean matchBrightness, jfloat detailAmount, jboolean chromaDenoise) {
+    if (clearPending(env)) return;
+    auto* engine = reinterpret_cast<CleanEngine*>(engineAddr);
+    if (!engine) return;
+    engine->setGhostRejectEnabled(ghostReject == JNI_TRUE);
+    engine->setMatchBrightness(matchBrightness == JNI_TRUE);
+    engine->setDetailAmount(detailAmount);
+    engine->setChromaEnabled(chromaDenoise == JNI_TRUE);
+}

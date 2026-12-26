@@ -4,18 +4,35 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import androidx.core.view.isVisible
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.activityViewModels
+import com.dan.timelapse.Effect
 import com.dan.timelapse.MainActivity
 import com.dan.timelapse.MainViewModel
 import com.dan.timelapse.R
 import com.dan.timelapse.data.CropRatio
 import com.dan.timelapse.databinding.TrayTransformBinding
+import com.dan.timelapse.stabilization.StabilizationCanvasMode
+import com.dan.timelapse.stabilization.StabilizationCropOverflow
+import com.dan.timelapse.stabilization.StabilizationReferenceFrame
+import com.dan.timelapse.stabilization.StabilizationTrackTarget
+import com.google.android.material.button.MaterialButtonToggleGroup
+import java.util.Locale
+import kotlin.math.roundToInt
 
 class TransformFragment : Fragment() {
     private val model: MainViewModel by activityViewModels()
     private var _binding: TrayTransformBinding? = null
     private val binding get() = _binding!!
+
+    private var isSyncing = false
+
+    companion object {
+        const val SMOOTHING_LIGHT_MS = 250
+        const val SMOOTHING_BALANCED_MS = 500
+        const val SMOOTHING_HEAVY_MS = 1000
+    }
 
     // Landscape aspect ratios
     private val landscapeRatios = listOf(
@@ -50,33 +67,290 @@ class TransformFragment : Fragment() {
         super.onViewCreated(view, savedInstanceState)
 
         setupSplitButtons()
-        setupSmoothingSlider()
+        setupSmoothingControls()
+        setupCropControls()
+        setupStabilizationControls()
         observeState()
+        refreshStabilizationUi()
     }
 
-    private fun setupSmoothingSlider() {
-        val slider = binding.sliderSmoothing
-        slider.valueFrom = 5f
-        slider.valueTo = 200f
-        slider.stepSize = 5f
-        val initial = (model.stabilizationSmoothing.value ?: 60).coerceIn(5, 200).toFloat()
-        slider.value = initial
-        binding.textSmoothingLabel.text = getString(R.string.smoothing_value, initial.toInt())
-        binding.stabilizationSmoothingGroup.visibility =
-            if (model.isStabilized.value == true) View.VISIBLE else View.GONE
-
-        slider.addOnChangeListener { _, value, fromUser ->
-            binding.textSmoothingLabel.text = getString(R.string.smoothing_value, value.toInt())
-            if (fromUser) model.setStabilizationSmoothing(value.toInt())
+    private fun setupSmoothingControls() {
+        binding.smoothingPresetGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked || isSyncing) return@addOnButtonCheckedListener
+            val ms = when (checkedId) {
+                R.id.btnSmoothLight -> SMOOTHING_LIGHT_MS
+                R.id.btnSmoothBalanced -> SMOOTHING_BALANCED_MS
+                R.id.btnSmoothHeavy -> SMOOTHING_HEAVY_MS
+                else -> return@addOnButtonCheckedListener
+            }
+            model.setStabilizationSmoothingMs(ms)
         }
+        binding.sliderSmoothing.addOnChangeListener { _, value, fromUser ->
+            val ms = value.roundToInt()
+            binding.textSmoothingLabel.text = smoothingLabel(ms)
+            if (fromUser) model.setStabilizationSmoothingMs(ms)
+        }
+    }
+
+    private fun setupCropControls() {
+        binding.sliderMaxCrop.addOnChangeListener { _, value, fromUser ->
+            val percent = value.roundToInt()
+            binding.textMaxCropLabel.text = getString(R.string.max_crop_value, percent)
+            if (fromUser) model.setStabilizationCropPercent(percent)
+        }
+    }
+
+    private fun setupStabilizationControls() {
+        binding.targetGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked || isSyncing) return@addOnButtonCheckedListener
+            val target = when (checkedId) {
+                R.id.btnTargetAuto -> StabilizationTrackTarget.AUTO
+                R.id.btnTargetScene -> StabilizationTrackTarget.SCENE
+                R.id.btnTargetStars -> StabilizationTrackTarget.STARS
+                R.id.btnTargetMask -> StabilizationTrackTarget.MASK
+                else -> return@addOnButtonCheckedListener
+            }
+            model.setStabilizationTarget(target)
+        }
+        binding.motionGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked || isSyncing) return@addOnButtonCheckedListener
+            when (checkedId) {
+                R.id.btnMotionSmooth -> model.setAlignToFirstFrame(false)
+                R.id.btnMotionLock -> model.setAlignToFirstFrame(true)
+            }
+        }
+        binding.referenceButtonGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked || isSyncing) return@addOnButtonCheckedListener
+            val reference = when (checkedId) {
+                R.id.btnReferenceFirst -> StabilizationReferenceFrame.FIRST
+                R.id.btnReferenceMiddle -> StabilizationReferenceFrame.MIDDLE
+                R.id.btnReferencePicked -> StabilizationReferenceFrame.PICKED
+                else -> return@addOnButtonCheckedListener
+            }
+            model.setStabilizationReference(reference)
+        }
+        binding.canvasGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked || isSyncing) return@addOnButtonCheckedListener
+            val mode = when (checkedId) {
+                R.id.btnCanvasCrop -> StabilizationCanvasMode.CROP_TO_FILL
+                R.id.btnCanvasFixed -> StabilizationCanvasMode.FIXED_FRAME
+                R.id.btnCanvasExpand -> StabilizationCanvasMode.EXPAND_CANVAS
+                else -> return@addOnButtonCheckedListener
+            }
+            model.setStabilizationCanvasMode(mode)
+        }
+        binding.overflowGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked || isSyncing) return@addOnButtonCheckedListener
+            val overflow = when (checkedId) {
+                R.id.btnOverflowReduce -> StabilizationCropOverflow.REDUCE_TO_FIT
+                R.id.btnOverflowExpand -> StabilizationCropOverflow.EXPAND_CANVAS
+                else -> return@addOnButtonCheckedListener
+            }
+            model.setStabilizationCropOverflow(overflow)
+        }
+        binding.switchInvertMask.setOnCheckedChangeListener { _, checked ->
+            if (!isSyncing) model.setStabilizationInvertMask(checked)
+        }
+        binding.switchRollStabilization.setOnCheckedChangeListener { _, checked ->
+            if (!isSyncing) model.setStabilizationRoll(checked)
+        }
+    }
+
+    private fun setupSplitButtons() {
+        binding.btnRotate.setOnClickListener { model.rotate() }
+
+        binding.btnRatio.setOnClickListener {
+            val ratios = getCurrentRatios()
+            val currentRatio = model.cropRatio.value ?: CropRatio.SOURCE
+            val currentIndex = ratios.indexOf(currentRatio).takeIf { it >= 0 } ?: 0
+            val selectedRatio = ratios[(currentIndex + 1) % ratios.size]
+            model.setCropRatio(selectedRatio)
+            val ratioFloat = if (selectedRatio == CropRatio.SOURCE) null else getRatioFloat(selectedRatio)
+            (activity as? MainActivity)?.applyVideoAspectRatio(ratioFloat)
+        }
+
+        binding.btnStabilize.setOnClickListener {
+            val newState = !(model.isStabilized.value ?: false)
+            model.setStabilization(newState)
+            refreshStabilizationUi()
+        }
+
+        binding.btnStabilizeMenu.setOnClickListener {
+            (activity as? MainActivity)?.openMaskEditor()
+        }
+    }
+
+    private fun getRatioFloat(ratio: CropRatio): Float? = when (ratio) {
+        CropRatio.RATIO_1_1 -> 1f
+        CropRatio.RATIO_4_3 -> 4f / 3f
+        CropRatio.RATIO_3_4 -> 3f / 4f
+        CropRatio.RATIO_16_9 -> 16f / 9f
+        CropRatio.RATIO_9_16 -> 9f / 16f
+        CropRatio.RATIO_4_5 -> 4f / 5f
+        CropRatio.RATIO_5_4 -> 5f / 4f
+        CropRatio.RATIO_21_9 -> 21f / 9f
+        CropRatio.RATIO_9_21 -> 9f / 21f
+        CropRatio.SOURCE -> null
+    }
+
+    private fun getCurrentRatios(): List<CropRatio> {
+        val outW = model.outputWidth
+        val outH = model.outputHeight
+        if (outW == 0 || outH == 0) return landscapeRatios
+        return if (outH > outW) portraitRatios else landscapeRatios
+    }
+
+    private fun observeState() {
+        binding.btnRotate.text = getString(R.string.rotate_value, model.rotation.value ?: 0)
+        binding.btnRatio.text = model.cropRatio.value?.displayName ?: "Crop (original)"
+
+        model.rotation.observe(viewLifecycleOwner) { rotation ->
+            binding.btnRotate.text = getString(R.string.rotate_value, rotation)
+        }
+        model.cropRatio.observe(viewLifecycleOwner) { ratio ->
+            binding.btnRatio.text = ratio?.displayName ?: "Crop (original)"
+        }
+
+        model.visualEffect.observe(viewLifecycleOwner) { refreshStabilizationUi() }
+        model.isStabilized.observe(viewLifecycleOwner) { refreshStabilizationUi() }
+        model.stabilizationTarget.observe(viewLifecycleOwner) { refreshStabilizationUi() }
+        model.stabilizationInvertMask.observe(viewLifecycleOwner) { refreshStabilizationUi() }
+        model.alignToFirstFrame.observe(viewLifecycleOwner) { refreshStabilizationUi() }
+        model.stabilizationReference.observe(viewLifecycleOwner) { refreshStabilizationUi() }
+        model.stabilizationRoll.observe(viewLifecycleOwner) { refreshStabilizationUi() }
+        model.stabilizationSmoothingMs.observe(viewLifecycleOwner) { refreshStabilizationUi() }
+        model.stabilizationCanvasMode.observe(viewLifecycleOwner) { refreshStabilizationUi() }
+        model.stabilizationCropOverflow.observe(viewLifecycleOwner) { refreshStabilizationUi() }
+        model.stabilizationZoom.observe(viewLifecycleOwner) { refreshStabilizationUi() }
+        model.stabilizationStatus.observe(viewLifecycleOwner) { status ->
+            binding.textStabilizationStatus.text =
+                status.ifBlank { getString(R.string.stabilization_status_pending) }
+        }
+    }
+
+    private fun refreshStabilizationUi() {
+        if (_binding == null) return
+        val effect = model.visualEffect.value ?: Effect.NONE
+        val builtIn = effect.hasBuiltInAlignment
+        val userEnabled = model.isStabilized.value == true
+        val enabled = builtIn || userEnabled
+        binding.textAlignmentBuiltIn.isVisible = builtIn
+        binding.stabilizationSection.isVisible = !builtIn
+        // Canvas policy is shown for built-in alignment effects even though the
+        // external Stabilize toggle is hidden; those processors always align.
+        binding.canvasSection.isVisible = enabled
+        if (!builtIn) {
+            applyStabilizeState(userEnabled)
+            binding.stabilizationControls.isVisible = userEnabled
+        }
+        if (!enabled) return
+
+        val target = model.stabilizationTarget.value ?: StabilizationTrackTarget.AUTO
+        val lock = model.alignToFirstFrame.value == true
+        val canvasMode =
+            model.stabilizationCanvasMode.value ?: StabilizationCanvasMode.CROP_TO_FILL
+        val overflow = model.stabilizationCropOverflow.value
+            ?: StabilizationCropOverflow.EXPAND_CANVAS
+        val reference = model.stabilizationReference.value
+            ?: StabilizationReferenceFrame.FIRST
+        val smoothingMs = (model.stabilizationSmoothingMs.value ?: 500)
+            .coerceIn(150, 1500)
+        val cropPercent = (((model.stabilizationZoom.value ?: 1.10f) - 1f) * 100f)
+            .roundToInt().coerceIn(5, 25)
+
+        isSyncing = true
+        try {
+            syncGroup(
+                binding.targetGroup,
+                when (target) {
+                    StabilizationTrackTarget.AUTO -> R.id.btnTargetAuto
+                    StabilizationTrackTarget.SCENE -> R.id.btnTargetScene
+                    StabilizationTrackTarget.STARS -> R.id.btnTargetStars
+                    StabilizationTrackTarget.MASK -> R.id.btnTargetMask
+                }
+            )
+            syncGroup(
+                binding.motionGroup,
+                if (lock) R.id.btnMotionLock else R.id.btnMotionSmooth
+            )
+            syncGroup(
+                binding.referenceButtonGroup,
+                when (reference) {
+                    StabilizationReferenceFrame.FIRST -> R.id.btnReferenceFirst
+                    StabilizationReferenceFrame.MIDDLE -> R.id.btnReferenceMiddle
+                    StabilizationReferenceFrame.PICKED -> R.id.btnReferencePicked
+                }
+            )
+            syncGroup(
+                binding.canvasGroup,
+                when (canvasMode) {
+                    StabilizationCanvasMode.CROP_TO_FILL -> R.id.btnCanvasCrop
+                    StabilizationCanvasMode.FIXED_FRAME -> R.id.btnCanvasFixed
+                    StabilizationCanvasMode.EXPAND_CANVAS -> R.id.btnCanvasExpand
+                }
+            )
+            syncGroup(
+                binding.overflowGroup,
+                when (overflow) {
+                    StabilizationCropOverflow.REDUCE_TO_FIT -> R.id.btnOverflowReduce
+                    StabilizationCropOverflow.EXPAND_CANVAS -> R.id.btnOverflowExpand
+                }
+            )
+            val presetId = when (smoothingMs) {
+                SMOOTHING_LIGHT_MS -> R.id.btnSmoothLight
+                SMOOTHING_BALANCED_MS -> R.id.btnSmoothBalanced
+                SMOOTHING_HEAVY_MS -> R.id.btnSmoothHeavy
+                else -> null
+            }
+            syncGroup(binding.smoothingPresetGroup, presetId)
+
+            binding.switchInvertMask.isChecked =
+                model.stabilizationInvertMask.value == true
+            binding.switchRollStabilization.isChecked =
+                model.stabilizationRoll.value != false
+
+            val sliderMs = (150 + ((smoothingMs - 150) / 50f).roundToInt() * 50)
+                .coerceIn(150, 1500)
+            if (binding.sliderSmoothing.value != sliderMs.toFloat()) {
+                binding.sliderSmoothing.value = sliderMs.toFloat()
+            }
+            binding.textSmoothingLabel.text = smoothingLabel(sliderMs)
+
+            if (binding.sliderMaxCrop.value != cropPercent.toFloat()) {
+                binding.sliderMaxCrop.value = cropPercent.toFloat()
+            }
+            binding.textMaxCropLabel.text =
+                getString(R.string.max_crop_value, cropPercent)
+        } finally {
+            isSyncing = false
+        }
+
+        binding.switchInvertMask.isVisible = target == StabilizationTrackTarget.MASK
+        binding.stabilizationSmoothingGroup.isVisible = !lock
+        binding.referenceGroup.isVisible = lock
+        binding.cropFillGroup.isVisible = canvasMode == StabilizationCanvasMode.CROP_TO_FILL
+
+        // Keep selected-state visibility coherent after a mode/target change.
+        if (!builtIn) binding.splitPillStabilize.isVisible = true
+    }
+
+    private fun syncGroup(group: MaterialButtonToggleGroup, id: Int?) {
+        if (id == null) {
+            group.clearChecked()
+        } else if (group.checkedButtonId != id) {
+            group.check(id)
+        }
+    }
+
+    private fun smoothingLabel(ms: Int): String {
+        val seconds = String.format(Locale.US, "%.2f", ms / 1000.0)
+        return getString(R.string.smoothing_value, seconds)
     }
 
     private fun applyStabilizeState(enabled: Boolean) {
         val btn = binding.btnStabilize
         btn.text = getString(if (enabled) R.string.stabilize_on else R.string.stabilize_off)
         btn.setIconResource(if (enabled) R.drawable.ic_stabilize else R.drawable.ic_stabilize_off)
-        // An OFF toggle must still look tappable. The old code set alpha 0.5 on a
-        // filled primary button, which read as "disabled".
         btn.alpha = 1f
         val primary = androidx.core.content.ContextCompat.getColor(requireContext(), R.color.colorPrimary)
         val onPrimary = androidx.core.content.ContextCompat.getColor(requireContext(), R.color.colorOnPrimary)
@@ -89,16 +363,12 @@ class TransformFragment : Fragment() {
             btn.iconTint = android.content.res.ColorStateList.valueOf(onPrimary)
             btn.strokeWidth = 0
         } else {
-            // Neutral outlined control, not a dimmed primary one: "off" is a valid
-            // state, not a disabled action.
             btn.backgroundTintList = android.content.res.ColorStateList.valueOf(android.graphics.Color.TRANSPARENT)
             btn.setTextColor(onSurface)
             btn.iconTint = android.content.res.ColorStateList.valueOf(onSurfaceVariant)
             btn.strokeWidth = (resources.displayMetrics.density * 1.2f).toInt()
             btn.strokeColor = android.content.res.ColorStateList.valueOf(outline)
         }
-        binding.stabilizationSmoothingGroup.visibility =
-            if (enabled) View.VISIBLE else View.GONE
     }
 
     override fun onPause() {
@@ -108,138 +378,17 @@ class TransformFragment : Fragment() {
 
     override fun onResume() {
         super.onResume()
-        
         view?.post {
             val activity = requireActivity() as? MainActivity
-            
-            // ONLY apply the saved math if we are looking at the Original Video
             if (activity?.isPlayingOriginalVideo == true) {
                 val savedRotation = model.rotation.value ?: 0
                 val savedCropRatio = model.cropRatio.value
-                
                 activity.applyVideoRotation(savedRotation)
-                
                 val ratioFloat = savedCropRatio?.let { getRatioFloat(it) }
                 activity.applyVideoAspectRatio(ratioFloat)
             }
         }
-    }
-
-    private fun getRatioFloat(ratio: CropRatio): Float? {
-        return when (ratio) {
-            CropRatio.RATIO_1_1 -> 1f / 1f
-            CropRatio.RATIO_4_3 -> 4f / 3f
-            CropRatio.RATIO_3_4 -> 3f / 4f
-            CropRatio.RATIO_16_9 -> 16f / 9f
-            CropRatio.RATIO_9_16 -> 9f / 16f
-            CropRatio.RATIO_4_5 -> 4f / 5f
-            CropRatio.RATIO_5_4 -> 5f / 4f
-            CropRatio.RATIO_21_9 -> 21f / 9f
-            CropRatio.RATIO_9_21 -> 9f / 21f
-            CropRatio.SOURCE -> null
-        }
-    }
-
-    private fun getCurrentRatios(): List<CropRatio> {
-        val outW = model.outputWidth
-        val outH = model.outputHeight
-
-        // Fallback if dimensions aren't loaded yet
-        if (outW == 0 || outH == 0) return landscapeRatios
-
-        // Check the actual oriented physical dimensions
-        val isPortrait = outH > outW
-        
-        // Return the correct list based on the CURRENT orientation
-        // We no longer aggressively filter out ratios, so the user always has a predictable list.
-        return if (isPortrait) portraitRatios else landscapeRatios
-    }
-
-    private fun setupSplitButtons() {
-        android.util.Log.d("TimeLapse", "TransformFragment setupSplitButtons called")
-        
-        // Rotate Button - cycles 0 -> 90 -> 180 -> 270 -> 0
-        binding.btnRotate.setOnClickListener {
-            android.util.Log.d("TimeLapse", "Rotate button ONCLICK triggered")
-            model.rotate()
-        }
-
-
-        // Ratio Button - dynamically finds the next valid aspect ratio
-        binding.btnRatio.setOnClickListener {
-            val ratios = getCurrentRatios()
-            val currentRatio = model.cropRatio.value ?: CropRatio.SOURCE
-            android.util.Log.d("TimeLapse", "Ratio button clicked - currentRatio=$currentRatio, ratios=$ratios")
-            
-            // Find where we are in the current valid list
-            var currentIndex = ratios.indexOf(currentRatio)
-            if (currentIndex == -1) currentIndex = 0
-            
-            // Cycle to the next valid ratio
-            val nextIndex = (currentIndex + 1) % ratios.size
-            val selectedRatio = ratios[nextIndex]
-            
-            android.util.Log.d("TimeLapse", "Setting crop ratio to: $selectedRatio")
-            model.setCropRatio(selectedRatio)
-            
-            // Get the ratio float for preview update
-            val ratioFloat = if (selectedRatio == CropRatio.SOURCE) null else getRatioFloat(selectedRatio)
-            
-            // Directly update preview to ensure it works
-            (activity as? MainActivity)?.applyVideoAspectRatio(ratioFloat)
-            
-
-        }
-
-
-        // Stabilize Toggle
-        binding.btnStabilize.setOnClickListener {
-            val currentState = model.isStabilized.value ?: false
-            val newState = !currentState
-            model.setStabilization(newState)
-
-            // Explicit UI updates
-            applyStabilizeState(newState)
-        }
-
-
-        // Edit Mask Button
-        binding.btnStabilizeMenu.setOnClickListener {
-            openMaskEditor()
-        }
-    }
-
-    private fun openMaskEditor() {
-        (activity as? MainActivity)?.let { mainActivity ->
-            mainActivity.openMaskEditor()
-        }
-    }
-
-    private fun observeState() {
-        // Observe rotation to update button text 
-        model.rotation.observe(viewLifecycleOwner) { rotation ->
-            binding.btnRotate.text = "Rotate ${rotation}°"
-        }
-
-
-        // Observe ratio to update button text
-        model.cropRatio.observe(viewLifecycleOwner) { ratio ->
-            val displayText = ratio?.displayName ?: "Crop (original)"
-            binding.btnRatio.text = displayText
-        }
-
-
-        // Observe stabilization state
-        model.isStabilized.observe(viewLifecycleOwner) { isEnabled ->
-            applyStabilizeState(isEnabled)
-        }
-
-        model.stabilizationSmoothing.observe(viewLifecycleOwner) { window ->
-            val value = window.coerceIn(5, 200).toFloat()
-            if (binding.sliderSmoothing.value != value) {
-                binding.sliderSmoothing.value = value
-            }
-        }
+        refreshStabilizationUi()
     }
 
     override fun onDestroyView() {

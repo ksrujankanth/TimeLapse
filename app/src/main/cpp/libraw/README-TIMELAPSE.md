@@ -21,5 +21,5 @@ Local build configuration is in `CMakeLists.txt`:
   handles normal camera RAW main images; Android has no system libjpeg headers)
 - no OpenMP (avoids competing with the render thread on a phone)
 
-Do not edit the LibRaw sources unless the change is recorded here and in
-`AGENTS.md`. `raw_jni.cpp` is the only integration point.
+Do not edit the LibRaw sources unless the change is recorded with the app change
+that required it. `raw_jni.cpp` is the only integration point.

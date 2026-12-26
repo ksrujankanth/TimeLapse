@@ -6,10 +6,21 @@ import android.util.Log
 import com.dan.timelapse.filters.*
 import com.dan.timelapse.stabilization.Affine
 import com.dan.timelapse.stabilization.CamState
+import com.dan.timelapse.stabilization.DEFAULT_CROP_ZOOM
+import com.dan.timelapse.stabilization.LightTrailsAlignTarget
 import com.dan.timelapse.stabilization.MAX_AUTO_CROP_ZOOM
+import com.dan.timelapse.stabilization.STABILIZATION_SMOOTHING_DEFAULT_MS
+import com.dan.timelapse.stabilization.PRE_STRIDE_MAX_SOURCE_FRAMES
+import com.dan.timelapse.stabilization.StabilizationCanvasMode
+import com.dan.timelapse.stabilization.StabilizationCropOverflow
+import com.dan.timelapse.stabilization.StabilizationReferenceFrame
+import com.dan.timelapse.stabilization.StabilizationTrackTarget
 import com.dan.timelapse.stabilization.StabilizationTracker
 import com.dan.timelapse.stabilization.appendTrackedState
 import com.dan.timelapse.stabilization.buildPlan
+import com.dan.timelapse.stabilization.rebaseCumulativePath
+import com.dan.timelapse.stabilization.stabilizationSampling
+import com.dan.timelapse.stabilization.stabilizationWindowFrames
 import com.dan.timelapse.stabilization.toCamState
 import com.dan.timelapse.video.RenderOutput
 import com.dan.timelapse.video.VideoWriter
@@ -86,10 +97,9 @@ class VideoProcessor(
     private val stabilizerTracker = StabilizationTracker()
     private val stabilizationPath = ArrayList<CamState>()
     private var stabilizationLastIndex = -1
-    /** True while rendering a single still from the legacy path (see renderHighResSnapshot). */
-    private var stillExportMode = false
     private var stabilizationMaskCache: Mat? = null
     private var stabilizationMaskSource: Long = 0L
+    private var stabilizationMaskInvert: Boolean = false
     
     /**
      * Reset filter chain state for a clean workspace.
@@ -181,19 +191,19 @@ class VideoProcessor(
     /**
      * Causal fallback path (used when the two-pass render plan is unavailable).
      *
-     * Frames arrive one at a time, so the smoothing is causal and the crop is a
-     * fixed conservative budget. The video render normally uses [buildRenderPlan]:
-     * it sees the whole clip, so it can smooth with zero phase and compute the
-     * exact crop. Both paths share the tracker and the geometry in
-     * stabilization/StabilizationMath.kt. A still export is left untouched (see
-     * the stillExportMode guard below).
+     * Frames arrive one at a time, so the smoothing is causal and the crop is the
+     * user's configured budget. The video and stacked-still paths normally use
+     * [buildRenderPlan]: it sees the whole range, so it can smooth with zero phase
+     * and solve the exact crop/expanded canvas. Both paths share the tracker and
+     * geometry in stabilization/StabilizationMath.kt.
      */
     private fun applyStabilization(frame: Mat, frameIndex: Int): Mat {
         if (frame.empty() || model.isStabilized.value != true) return frame
-        // A still export is one frame: there is no path to smooth and no crop budget
-        // that can be justified. Warping it would apply the 3% preview crop and a
-        // CUBIC resample to a frame the user explicitly picked.
-        if (stillExportMode) return frame
+        val target = model.stabilizationTarget.value ?: StabilizationTrackTarget.AUTO
+        val invertMask = model.stabilizationInvertMask.value == true
+        stabilizerTracker.setTarget(target)
+        val autoStarLock =
+            target == StabilizationTrackTarget.AUTO && stabilizerTracker.isPureStarField
 
         // A backwards or repeated index means the caller restarted or scrubbed.
         if (frameIndex <= 0 || frameIndex <= stabilizationLastIndex) resetStabilizationState()
@@ -202,12 +212,25 @@ class VideoProcessor(
         val cx = frame.cols() / 2.0
         val cy = frame.rows() / 2.0
         val anchor = model.alignToFirstFrame.value ?: false
-        val window = model.stabilizationSmoothing.value?.coerceIn(5, 200) ?: 60
+        val outFps = (model.outputFps.value ?: model.previewFps.value ?: 30).coerceAtLeast(1)
+        val window = stabilizationWindowFrames(
+            model.stabilizationSmoothingMs.value ?: STABILIZATION_SMOOTHING_DEFAULT_MS,
+            outFps
+        )
         val maxCrop = userCropBudget()
+        val configuredMode =
+            model.stabilizationCanvasMode.value ?: StabilizationCanvasMode.CROP_TO_FILL
+        // The causal fallback computes one frame at a time and cannot grow a canvas
+        // deterministically; fall back to crop-to-fill and say so in the status line.
+        val fallbackMode = if (configuredMode == StabilizationCanvasMode.EXPAND_CANVAS) {
+            StabilizationCanvasMode.CROP_TO_FILL
+        } else {
+            configuredMode
+        }
 
         val estimate = stabilizerTracker.analyze(
             frame,
-            processedMask(frame.cols(), frame.rows())
+            processedMask(frame.cols(), frame.rows(), invertMask)
         )
         // A rejected-but-fitted frame still carries the bogus dx/dy/angle (only an
         // outright tracker failure returns identity). Composing that onto the path
@@ -220,15 +243,17 @@ class VideoProcessor(
             cumulative = stabilizationPath,
             width = frame.cols(),
             height = frame.rows(),
-            anchor = anchor,
+            anchor = anchor || autoStarLock,
             smoothingWindow = window,
             maxCrop = maxCrop,
             centerX = cx,
             centerY = cy,
-            cropOverride = if (maxCrop > 1.0000001) minOf(maxCrop, 1.03) else 1.0
+            canvasMode = fallbackMode,
+            cropOverflow = StabilizationCropOverflow.REDUCE_TO_FIT,
+            rollStabilization = model.stabilizationRoll.value != false
         )
         val warp = plan.warps.lastOrNull() ?: return frame
-        return warpFrame(frame, warp)
+        return warpFrame(frame, warp, blackEdges = plan.blackEdges)
     }
 
     /**
@@ -246,27 +271,56 @@ class VideoProcessor(
         step: Int,
         renderWidth: Int,
         renderHeight: Int,
+        /** Null = the user's Transform-tab Stabilize settings; non-null = an
+         *  effect-owned alignment request (Light Trails / HDR / Motion Extract). */
+        settings: AlignmentSettings? = null,
         onAnalysisProgress: ((Int, Int) -> Unit)? = null
     ): RenderStabilizationPlan? {
-        val anchor = model.alignToFirstFrame.value ?: false
-        val window = model.stabilizationSmoothing.value?.coerceIn(5, 200) ?: 60
-        val maxCrop = userCropBudget()
+        val align = settings ?: externalAlignmentSettings()
+        val anchor = align.lockToReference
+        val target = align.target
+        val invertMask = align.invertMask
+        val rollStabilization = align.rollStabilization
+        val canvasMode = align.canvasMode
+        val cropOverflow = align.cropOverflow
+        val maxCrop = align.maxCropZoom
+        val smoothingMs = align.smoothingMs
+        val referenceChoice = align.reference
+        val outFps = (model.outputFps.value ?: model.previewFps.value ?: 30).coerceAtLeast(1)
 
+        stabilizerTracker.setTarget(target)
         stabilizerTracker.reset()
 
+        val span = (endFrame - startFrame + 1).coerceAtLeast(1)
+        // Low-stride video gets a full pre-stride analysis so LK sees source-frame
+        // motion instead of N-frame jumps. High stride and image sequences keep
+        // delivered-frame analysis; the tracker's 4-level LK, RANSAC retry and phase
+        // correlation fallback cover those larger jumps.
+        val sampling = stabilizationSampling(
+            step = step,
+            sourceFrames = span,
+            isVideo = input is VideoFramesInput,
+            maxPreStrideSourceFrames = PRE_STRIDE_MAX_SOURCE_FRAMES
+        )
+        val preStride = sampling.preStride
+        val analysisStep = sampling.analysisStep
+        val pathStride = sampling.pathStride
+        val window = stabilizationWindowFrames(smoothingMs, outFps, pathStride)
+
         val cumulativeStates = ArrayList<CamState>()
+        val analysisIndices = ArrayList<Int>()
         var processedWidth = 0
         var analyzed = 0
         var accepted = 0
 
         try {
-            input.forEachAnalysisFrame(startFrame, ANALYSIS_WIDTH, step = step) { index, rawFrame ->
+            input.forEachAnalysisFrame(startFrame, ANALYSIS_WIDTH, step = analysisStep) { index, rawFrame ->
                 if (model.isProcessingCancelled.value == true) return@forEachAnalysisFrame false
                 if (index > endFrame) return@forEachAnalysisFrame false
-                // Must match the render loop exactly: sampling is a stride relative
-                // to startFrame, not an absolute `index % step`, so the first kept
-                // frame is always startFrame and both passes see the same indices.
-                if (!InputSpeed.keeps(index - startFrame, step)) return@forEachAnalysisFrame true
+                // Sampling is relative to startFrame, not an absolute `index % step`,
+                // so the first kept frame is always startFrame and both passes see
+                // the same indices.
+                if (!InputSpeed.keeps(index - startFrame, analysisStep)) return@forEachAnalysisFrame true
                 // Analysis can run for a while; keep the hang watchdog quiet.
                 lastFrameStartMs = System.currentTimeMillis()
 
@@ -283,7 +337,7 @@ class VideoProcessor(
                 try {
                     val estimate = stabilizerTracker.analyze(
                         processed,
-                        processedMask(processed.cols(), processed.rows())
+                        processedMask(processed.cols(), processed.rows(), invertMask)
                     )
                     if (processedWidth == 0) processedWidth = processed.cols()
                     if (processedWidth == 0) return@forEachAnalysisFrame true
@@ -308,6 +362,7 @@ class VideoProcessor(
                     cumulativeStates.add(
                         appendTrackedState(cumulativeStates, delta, estimate.valid, cx, cy)
                     )
+                    analysisIndices.add(index)
                     analyzed++
                     if (estimate.valid) accepted++
                     onAnalysisProgress?.invoke(index, endFrame)
@@ -317,49 +372,232 @@ class VideoProcessor(
                 true
             }
 
-            if (cumulativeStates.isEmpty()) return null
+            if (cumulativeStates.isEmpty()) {
+                if (model.isProcessingCancelled.value != true) {
+                    model.updateStabilizationStatus("Stabilization analysis produced no frames; using fallback.")
+                }
+                return null
+            }
+
+            // A PURE star field keeps the historical auto-lock in Auto/Smooth; an
+            // explicit target or canvas mode never silently changes the motion mode.
+            val starField = stabilizerTracker.isStarField
+            val pureStarField = stabilizerTracker.isPureStarField
+            val effectiveAnchor = anchor ||
+                (target == StabilizationTrackTarget.AUTO && starField && pureStarField)
+
+            val cx = renderWidth / 2.0
+            val cy = renderHeight / 2.0
+            val referenceOrdinal = if (effectiveAnchor) {
+                resolveReferenceOrdinal(
+                    referenceChoice,
+                    analysisIndices,
+                    startFrame,
+                    endFrame,
+                    model.resolveSelectedSourceFrameIndex()
+                )
+            } else 0
+            val pathForPlan = if (effectiveAnchor && referenceOrdinal > 0) {
+                rebaseCumulativePath(cumulativeStates, referenceOrdinal, cx, cy)
+            } else {
+                cumulativeStates
+            }
 
             val plan = buildPlan(
-                cumulative = cumulativeStates,
+                cumulative = pathForPlan,
                 width = renderWidth,
                 height = renderHeight,
-                anchor = anchor,
+                anchor = effectiveAnchor,
                 smoothingWindow = window,
                 maxCrop = maxCrop,
-                centerX = renderWidth / 2.0,
-                centerY = renderHeight / 2.0
+                centerX = cx,
+                centerY = cy,
+                canvasMode = canvasMode,
+                cropOverflow = cropOverflow,
+                rollStabilization = rollStabilization
             )
-            Log.d(
+
+            // Pre-stride analysis collects every source frame; sample only the
+            // delivered render ordinals so pass 2 still keys by ordinal.
+            val deliveredWarps = if (preStride && step > 1) {
+                val selected = ArrayList<Affine>(plan.warps.size)
+                for (i in analysisIndices.indices) {
+                    if (InputSpeed.keeps(analysisIndices[i] - startFrame, step)) {
+                        selected.add(plan.warps[i])
+                    }
+                }
+                selected
+            } else {
+                plan.warps
+            }
+
+            val targetLabel = when (target) {
+                StabilizationTrackTarget.SCENE -> "Scene"
+                StabilizationTrackTarget.STARS -> "Stars"
+                StabilizationTrackTarget.MASK -> "Mask"
+                StabilizationTrackTarget.AUTO -> if (starField) "Stars" else "Scene"
+            }
+            val canvasText = when {
+                plan.expanded ->
+                    "expanded ${plan.canvasWidth}×${plan.canvasHeight}" +
+                        if (plan.canvasScaledDown) " (scaled to 4K cap)" else ""
+                canvasMode == StabilizationCanvasMode.FIXED_FRAME ->
+                    "fixed frame (borders)"
+                plan.cropCapped ->
+                    "crop ${percentLabel(plan.zoom)}% (needed " +
+                        "${percentLabel(plan.requiredZoom)}%, limited)"
+                else -> "crop ${percentLabel(plan.zoom)}%"
+            }
+            val summary = "Target $targetLabel · $accepted/$analyzed frames · " +
+                "$canvasText · residual ${"%.2f".format(plan.residualRmsPx)} px"
+            model.updateStabilizationStatus(summary)
+            Log.i(
                 "Stabilization",
-                "Plan: ${plan.warps.size} frames, crop ${"%.3f".format(plan.zoom)}, " +
-                    "accepted $accepted/$analyzed, residual ${"%.2f".format(plan.residualRmsPx)} px"
+                "Plan (${align.source}): ${deliveredWarps.size} delivered warps, $summary, " +
+                    "path=${cumulativeStates.size}, analysisStep=$analysisStep, " +
+                    "window=$window, target=$target, starField=$starField " +
+                    "pureStar=$pureStarField roll=$rollStabilization mode=$canvasMode " +
+                    "overflow=$cropOverflow requiredZoom=${"%.3f".format(plan.requiredZoom)} " +
+                    "starField=$starField expanded=${plan.expanded} " +
+                    "canvas=${plan.canvasWidth}x${plan.canvasHeight}"
             )
             return RenderStabilizationPlan(
-                warps = plan.warps,
+                warps = deliveredWarps,
                 zoom = plan.zoom,
                 analyzedFrames = analyzed,
                 acceptedFrames = accepted,
-                residualPx = plan.residualRmsPx
+                residualPx = plan.residualRmsPx,
+                outputWidth = if (plan.expanded) plan.canvasWidth else 0,
+                outputHeight = if (plan.expanded) plan.canvasHeight else 0,
+                expanded = plan.expanded,
+                starField = starField,
+                blackEdges = plan.blackEdges
             )
         } catch (e: Exception) {
-            Log.e("Stabilization", "Render plan failed; falling back to pass-through", e)
+            Log.e("Stabilization", "Render plan failed (${align.source}); falling back", e)
+            if (model.isProcessingCancelled.value != true) {
+                model.updateStabilizationStatus(
+                    "Stabilization analysis failed; using fallback " +
+                        "at ${percentLabel(align.maxCropZoom)}% crop."
+                )
+            }
             return null
+        }
+    }
+
+    private data class AlignmentSettings(
+        val target: StabilizationTrackTarget,
+        val lockToReference: Boolean,
+        val reference: StabilizationReferenceFrame,
+        val invertMask: Boolean,
+        val rollStabilization: Boolean,
+        val canvasMode: StabilizationCanvasMode,
+        val cropOverflow: StabilizationCropOverflow,
+        val maxCropZoom: Double,
+        val smoothingMs: Int,
+        val source: String
+    )
+
+    private fun externalAlignmentSettings(): AlignmentSettings = AlignmentSettings(
+        target = model.stabilizationTarget.value ?: StabilizationTrackTarget.AUTO,
+        lockToReference = model.alignToFirstFrame.value ?: false,
+        reference = model.stabilizationReference.value ?: StabilizationReferenceFrame.FIRST,
+        invertMask = model.stabilizationInvertMask.value == true,
+        rollStabilization = model.stabilizationRoll.value != false,
+        canvasMode = model.stabilizationCanvasMode.value ?: StabilizationCanvasMode.CROP_TO_FILL,
+        cropOverflow = model.stabilizationCropOverflow.value
+            ?: StabilizationCropOverflow.EXPAND_CANVAS,
+        maxCropZoom = userCropBudget(),
+        smoothingMs = model.stabilizationSmoothingMs.value
+            ?: STABILIZATION_SMOOTHING_DEFAULT_MS,
+        source = "Stabilize"
+    )
+
+    /**
+     * Effect-owned alignment requests. These run the same two-pass tracker and
+     * crop-to-fill plan as external stabilization, but only when the effect's
+     * own control asks for it (and external Stabilize is off).
+     */
+    private fun effectAlignmentSettings(effect: Effect): AlignmentSettings? {
+        val base = AlignmentSettings(
+            target = StabilizationTrackTarget.SCENE,
+            lockToReference = true,
+            reference = StabilizationReferenceFrame.FIRST,
+            invertMask = false,
+            rollStabilization = true,
+            canvasMode = StabilizationCanvasMode.CROP_TO_FILL,
+            cropOverflow = StabilizationCropOverflow.REDUCE_TO_FIT,
+            maxCropZoom = userCropBudget(),
+            smoothingMs = STABILIZATION_SMOOTHING_DEFAULT_MS,
+            source = ""
+        )
+        return when (effect.baseEffect) {
+            Effect.LIGHTEST_PIXELS -> when (
+                model.lightTrailsAlign.value ?: LightTrailsAlignTarget.OFF
+            ) {
+                LightTrailsAlignTarget.OFF -> null
+                LightTrailsAlignTarget.SCENE ->
+                    base.copy(source = "Light Trails align scene")
+                LightTrailsAlignTarget.STARS -> base.copy(
+                    target = StabilizationTrackTarget.STARS,
+                    source = "Light Trails align stars"
+                )
+            }
+            Effect.HDR -> if (model.hdrAlignBracket.value != false) {
+                base.copy(source = "HDR bracket align")
+            } else null
+            Effect.MOTION_EXTRACTION -> if (model.motionExtractAlign.value != false) {
+                base.copy(
+                    target = StabilizationTrackTarget.AUTO,
+                    source = "Motion Extract align"
+                )
+            } else null
+            else -> null
+        }
+    }
+
+    private fun percentLabel(zoom: Double): String =
+        "%.1f".format((zoom - 1.0) * 100.0)
+
+    private fun resolveReferenceOrdinal(
+        reference: StabilizationReferenceFrame,
+        analysisIndices: List<Int>,
+        startFrame: Int,
+        endFrame: Int,
+        pickedSourceFrame: Int?
+    ): Int {
+        if (analysisIndices.isEmpty()) return 0
+        return when (reference) {
+            StabilizationReferenceFrame.FIRST -> 0
+            StabilizationReferenceFrame.MIDDLE -> analysisIndices.size / 2
+            StabilizationReferenceFrame.PICKED -> {
+                val wanted = pickedSourceFrame ?: ((startFrame + endFrame) / 2)
+                analysisIndices.indices.minByOrNull {
+                    kotlin.math.abs(analysisIndices[it] - wanted)
+                } ?: 0
+            }
         }
     }
 
     /** User's max-crop setting expressed as a zoom. 1.0 = never crop. */
     private fun userCropBudget(): Double =
-        (model.stabilizationZoom.value ?: 1.05f).toDouble().coerceIn(1.0, MAX_AUTO_CROP_ZOOM)
+        (model.stabilizationZoom.value ?: DEFAULT_CROP_ZOOM).toDouble()
+            .coerceIn(1.0, MAX_AUTO_CROP_ZOOM)
 
     /**
      * Mask in processed-frame coordinates. Rotating/cropping a full-resolution
      * mask on every frame was one of the most expensive parts of the old loop;
      * do it once per mask and cache the result.
      */
-    private fun processedMask(width: Int, height: Int): Mat? {
+    @Suppress("unused")
+    private fun processedMask(width: Int, height: Int): Mat? =
+        processedMask(width, height, invert = false)
+
+    private fun processedMask(width: Int, height: Int, invert: Boolean): Mat? {
         val source = model.firstFrameMask.value
         if (source == null || source.empty()) return null
         if (stabilizationMaskSource == source.nativeObj &&
+            stabilizationMaskInvert == invert &&
             stabilizationMaskCache?.cols() == width &&
             stabilizationMaskCache?.rows() == height
         ) {
@@ -367,29 +605,33 @@ class VideoProcessor(
         }
         return try {
             val processed = applyEffects(source)
-            stabilizationMaskCache?.release()
-            stabilizationMaskCache = null
-            if (processed.cols() == width && processed.rows() == height) {
-                stabilizationMaskCache = processed
-                stabilizationMaskSource = source.nativeObj
-                processed
-            } else {
+            var sized = processed
+            if (sized.cols() != width || sized.rows() != height) {
                 // The mask is authored at the full input resolution while analysis
-                // frames are downscaled to ANALYSIS_WIDTH. Dropping the mask on a
-                // size mismatch silently disabled mask exclusion for every source
-                // wider than the analysis width, so resize it instead. NEAREST keeps
+                // frames are downscaled to ANALYSIS_WIDTH. Resize with NEAREST to keep
                 // the painted region's edges.
                 val resized = Mat()
                 Imgproc.resize(
-                    processed, resized,
+                    sized, resized,
                     org.opencv.core.Size(width.toDouble(), height.toDouble()),
                     0.0, 0.0, Imgproc.INTER_NEAREST
                 )
-                processed.release()
-                stabilizationMaskCache = resized
-                stabilizationMaskSource = source.nativeObj
-                resized
+                sized.release()
+                sized = resized
             }
+            val finalMask = if (invert) {
+                val inverted = Mat()
+                Core.bitwise_not(sized, inverted)
+                sized.release()
+                inverted
+            } else {
+                sized
+            }
+            stabilizationMaskCache?.release()
+            stabilizationMaskCache = finalMask
+            stabilizationMaskSource = source.nativeObj
+            stabilizationMaskInvert = invert
+            finalMask
         } catch (e: Exception) {
             Log.w("Stabilization", "Mask preparation failed", e)
             null
@@ -399,8 +641,36 @@ class VideoProcessor(
     /**
      * Apply a center-pivot affine. BORDER_REPLICATE guarantees the output never
      * contains black bars; the crop normally keeps sampling inside the source.
+     * An expanded (panorama) plan passes its larger output canvas explicitly.
      */
-    private fun warpFrame(frame: Mat, warp: Affine): Mat {
+    private fun warpFrame(
+        frame: Mat,
+        warp: Affine,
+        outputWidth: Int = 0,
+        outputHeight: Int = 0,
+        blackEdges: Boolean = false
+    ): Mat = warpFrameInternal(
+        frame, warp, outputWidth, outputHeight, blackEdges, wantCoverage = false
+    ).first
+
+    private fun warpFrameWithCoverage(
+        frame: Mat,
+        warp: Affine,
+        outputWidth: Int = 0,
+        outputHeight: Int = 0,
+        blackEdges: Boolean = true
+    ): Pair<Mat, Mat?> = warpFrameInternal(
+        frame, warp, outputWidth, outputHeight, blackEdges, wantCoverage = true
+    )
+
+    private fun warpFrameInternal(
+        frame: Mat,
+        warp: Affine,
+        outputWidth: Int,
+        outputHeight: Int,
+        blackEdges: Boolean,
+        wantCoverage: Boolean
+    ): Pair<Mat, Mat?> {
         // A sub-pixel warp is pure resampling loss. Locked-off shots have an
         // identity plan, so pass the original pixels through bit-exact.
         val identity = kotlin.math.abs(warp.m00 - 1.0) < 1e-9 &&
@@ -409,21 +679,63 @@ class VideoProcessor(
             kotlin.math.abs(warp.m11 - 1.0) < 1e-9 &&
             kotlin.math.abs(warp.m02) < 0.05 &&
             kotlin.math.abs(warp.m12) < 0.05
-        if (identity) return frame
+        if (identity && (outputWidth <= 0 || (outputWidth == frame.cols() && outputHeight == frame.rows()))) {
+            val mask = if (wantCoverage && blackEdges) {
+                Mat(frame.rows(), frame.cols(), CvType.CV_8UC1, Scalar(255.0))
+            } else null
+            return frame to mask
+        }
 
         val m = Mat(2, 3, CvType.CV_64F)
         m.put(0, 0, warp.m00, warp.m01, warp.m02)
         m.put(1, 0, warp.m10, warp.m11, warp.m12)
         val out = Mat()
+        var coverage: Mat? = null
+        val dsize = if (outputWidth > 0 && outputHeight > 0) {
+            Size(outputWidth.toDouble(), outputHeight.toDouble())
+        } else {
+            frame.size()
+        }
         try {
+            // A crop plan zooms enough that BORDER_REPLICATE only affects sub-pixel
+            // noise at the rim. Fixed-frame and expanded canvases legitimately have
+            // areas this frame never saw: fill them cleanly with black instead of
+            // smearing edge columns/rows across the canvas.
             Imgproc.warpAffine(
-                frame, out, m, frame.size(),
-                Imgproc.INTER_CUBIC, Core.BORDER_REPLICATE, Scalar(0.0, 0.0, 0.0)
+                frame, out, m, dsize,
+                Imgproc.INTER_CUBIC,
+                if (blackEdges) Core.BORDER_CONSTANT else Core.BORDER_REPLICATE,
+                Scalar(0.0, 0.0, 0.0)
             )
+            if (wantCoverage && blackEdges) {
+                val srcMask = Mat(frame.rows(), frame.cols(), CvType.CV_8UC1, Scalar(255.0))
+                try {
+                    val warpedMask = Mat()
+                    Imgproc.warpAffine(
+                        srcMask, warpedMask, m, dsize,
+                        Imgproc.INTER_NEAREST, Core.BORDER_CONSTANT, Scalar(0.0)
+                    )
+                    coverage = warpedMask
+                } finally {
+                    srcMask.release()
+                }
+            }
         } finally {
             m.release()
         }
-        return out
+        return out to coverage
+    }
+
+    private fun supportsCoverageMask(effect: Effect): Boolean = when (effect) {
+        Effect.AVERAGE, Effect.ENDLESS_AVERAGE,
+        Effect.AVERAGE_WEIGHTED_FOR_LAST, Effect.ENDLESS_AVERAGE_WEIGHTED_FOR_LAST,
+        Effect.AVERAGE_WEIGHTED_FOR_LIGHT, Effect.ENDLESS_AVERAGE_WEIGHTED_FOR_LIGHT,
+        Effect.LIGHTEST_PIXELS, Effect.ENDLESS_LIGHTEST_PIXELS,
+        Effect.DARKEST_PIXELS, Effect.ENDLESS_DARKEST_PIXELS,
+        Effect.ADD, Effect.ENDLESS_ADD,
+        Effect.HDR,
+        Effect.MEDIAN_STACK, Effect.ENDLESS_MEDIAN_STACK -> true
+        else -> false
     }
 
     private fun resetStabilizationState() {
@@ -433,6 +745,7 @@ class VideoProcessor(
         stabilizationMaskCache?.release()
         stabilizationMaskCache = null
         stabilizationMaskSource = 0L
+        stabilizationMaskInvert = false
     }
 
     /** Precomputed warps for one render, indexed by rendered-frame ordinal. */
@@ -441,7 +754,12 @@ class VideoProcessor(
         val zoom: Double,
         val analyzedFrames: Int,
         val acceptedFrames: Int,
-        val residualPx: Double
+        val residualPx: Double,
+        val outputWidth: Int,
+        val outputHeight: Int,
+        val expanded: Boolean,
+        val starField: Boolean,
+        val blackEdges: Boolean
     ) {
         fun warpAt(index: Int): Affine? = warps.getOrNull(index)
         val frameCount: Int get() = warps.size
@@ -523,8 +841,24 @@ class VideoProcessor(
             }
 
             // 3. Mandatory Even Dimension Sanitization for Hardware Encoders
-            val finalWidth = (outW / 2) * 2
-            val finalHeight = (outH / 2) * 2
+            var finalWidth = (outW / 2) * 2
+            var finalHeight = (outH / 2) * 2
+
+            // Stills can be several times the output size (a 21 MP folder rendered
+            // at 1440p). Pass 2 asks the input for a decode that still covers the
+            // encoder frame, which cuts the per-frame Bitmap+Mat transient from
+            // ~171 MB to ~43 MB and avoids "Failed to allocate 85675008 bytes" on
+            // a 1.9 GB device. The target is in SOURCE orientation: for a 90/270
+            // Transform rotation the rotated frame is finalWidth x finalHeight, so
+            // the decoded frame must cover finalHeight x finalWidth before rotation.
+            val rotated90 = rotation == 90 || rotation == 270
+            val decodeTargetWidth = if (rotated90) finalHeight else finalWidth
+            val decodeTargetHeight = if (rotated90) finalWidth else finalHeight
+            Log.d(
+                "VideoProcessor",
+                "Render decode target: ${decodeTargetWidth}x$decodeTargetHeight " +
+                        "(source ${input.width}x${input.height}, rotation=$rotation)"
+            )
 
             // Export FPS is the user's output setting. previewFps only controls
             // the live preview; it must never silently override the saved file.
@@ -533,13 +867,6 @@ class VideoProcessor(
 
             // Check if source is images (RGB from Android) vs video (BGR from OpenCV)
             val sourceIsImages = input is ImagesFramesInput
-            // `frameSink` turns this render into an image-sequence export: the exact
-            // same prepared frames go to the sink instead of the encoder, and all
-            // video-only stages (retime, audio mux, degeneracy) are skipped.
-            val writer = if (frameSink == null) {
-                VideoWriter(outputPath, outFps, model.encodingH265.value ?: false, finalWidth, finalHeight, sourceIsImages, qualityPercent)
-            } else null
-            val baseSink: FramesConsumer = frameSink ?: writer!!
 
             val baseEffect = renderOverrides?.effect ?: model.visualEffect.value ?: Effect.NONE
             val isEndless = renderOverrides?.endless ?: (model.isEndless.value ?: false)
@@ -552,7 +879,7 @@ class VideoProcessor(
                 return false
             }
             if (effect.isStillOnly) {
-                failureMessage = "\"${effect.friendlyName}\" works on photos, not video."
+                failureMessage = "\"${effect.friendlyName}\" renders a single still image, not a video."
                 Log.w("VideoProcessor", "Render refused: $failureMessage (effect=$effect)")
                 return false
             }
@@ -610,8 +937,17 @@ class VideoProcessor(
             // post-loop retime that the progress bar never shows. The job is left
             // open (no finish()) so the caller can add the audio mux and gallery
             // write it performs after startRendering() returns.
-            val stabilizedNow = model.isStabilized.value == true
-            val hasAudioMux = writer != null && com.dan.timelapse.eta.EtaSpecs.shouldPlanMux(
+            val externalAlignment = model.isStabilized.value == true &&
+                !effect.hasBuiltInAlignment
+            val effectAlignment = if (!effect.hasBuiltInAlignment) {
+                effectAlignmentSettings(effect)
+            } else null
+            val alignmentActive = externalAlignment || effectAlignment != null
+            val stabilizedNow = alignmentActive
+            // The encoder is created after motion analysis so an expanded panorama
+            // plan can set the output canvas size; frameSink == null is exactly the
+            // condition under which a VideoWriter will exist.
+            val hasAudioMux = frameSink == null && com.dan.timelapse.eta.EtaSpecs.shouldPlanMux(
                 preserveAudio = model.preserveAudio.value == true,
                 sourceIsVideo = input is VideoFramesInput
             )
@@ -649,7 +985,7 @@ class VideoProcessor(
                         "key=${etaSignature.levelKey(0)}"
             )
 
-            val renderUnitsPerFrame = com.dan.timelapse.eta.EtaUnits.megapixels(finalWidth, finalHeight)
+            var renderUnitsPerFrame = com.dan.timelapse.eta.EtaUnits.megapixels(finalWidth, finalHeight)
                 .coerceAtLeast(0.01) *
                 com.dan.timelapse.eta.EtaUnits.effectCost(effect.name, effectiveFrameBlending)
             val analysisUnits = com.dan.timelapse.eta.EtaUnits.analysisUnits(
@@ -675,8 +1011,13 @@ class VideoProcessor(
             // One-shot diagnostic: if pass 1 produced fewer states than pass 2 consumes,
             // every later frame silently renders unstabilized. Never silent.
             var warpExhaustedLogged = false
-            if (model.isStabilized.value == true) {
-                val probe = input.firstFrame()
+            if (alignmentActive) {
+                // Probe with the SAME decode size pass 2 will deliver: the render
+                // plan stores warps in processed-frame pixels and warpFrame() applies
+                // them to the decoded frame, so both passes must agree.
+                val probe = input.getRenderFrame(
+                    actualStartFrame, decodeTargetWidth, decodeTargetHeight
+                ) ?: input.firstFrame()
                 val probeProcessed = try {
                     if (probe.empty()) null else applyEffects(probe)
                 } finally {
@@ -696,7 +1037,8 @@ class VideoProcessor(
                         endFrame = actualEndFrame,
                         step = step,
                         renderWidth = probeWidth,
-                        renderHeight = probeHeight
+                        renderHeight = probeHeight,
+                        settings = if (externalAlignment) null else effectAlignment
                     ) { index, _ ->
                         val progressed = (index - actualStartFrame + 1).coerceIn(0, span)
                         val scaled = (progressed.toLong() * progressHead / span).toInt()
@@ -716,11 +1058,46 @@ class VideoProcessor(
                         // Analysis failed: fall back to the causal path rather than
                         // rendering without stabilization.
                         Log.w("Stabilization", "Two-pass analysis unavailable; using causal fallback")
+                        model.updateStabilizationStatus(
+                            "Stabilization analysis failed; using causal fallback."
+                        )
                     }
+                } else {
+                    Log.w("Stabilization", "Probe frame unavailable; using causal fallback")
+                    model.updateStabilizationStatus(
+                        "Stabilization analysis unavailable; using causal fallback."
+                    )
                 }
             }
             if (model.isProcessingCancelled.value == true) return false
-            
+
+            // An expanded stabilization plan (star-field lock / panorama) owns a
+            // larger output canvas than the source. Set the encoder size from it and
+            // refresh the per-frame ETA cost for the actual canvas.
+            if (renderStabilization?.expanded == true) {
+                finalWidth = renderStabilization.outputWidth
+                finalHeight = renderStabilization.outputHeight
+                renderUnitsPerFrame = com.dan.timelapse.eta.EtaUnits
+                    .megapixels(finalWidth, finalHeight)
+                    .coerceAtLeast(0.01) *
+                    com.dan.timelapse.eta.EtaUnits.effectCost(effect.name, effectiveFrameBlending)
+                Log.i(
+                    "Stabilization",
+                    "Expanded canvas output: ${finalWidth}x$finalHeight"
+                )
+            }
+
+            // `frameSink` turns this render into an image-sequence export: the exact
+            // same prepared frames go to the sink instead of the encoder, and all
+            // video-only stages (retime, audio mux, degeneracy) are skipped.
+            val writer = if (frameSink == null) {
+                VideoWriter(
+                    outputPath, outFps, model.encodingH265.value ?: false,
+                    finalWidth, finalHeight, sourceIsImages, qualityPercent
+                )
+            } else null
+            val baseSink: FramesConsumer = frameSink ?: writer!!
+
             Log.d("VideoProcessor", "Using effect: $effect, isEndless: $isEndless, frameBlending: $frameBlending")
             val blendBias = model.blendBias.value ?: 50
 
@@ -738,7 +1115,11 @@ class VideoProcessor(
                 Effect.ENDLESS_LIGHTEST_PIXELS -> EndlessLightestPixelsFramesFilter(baseSink)
                 Effect.ENDLESS_ADD -> EndlessAddFramesFilter(baseSink)
                 Effect.ENDLESS_DARKEST_PIXELS -> EndlessDarkestPixelsFramesFilter(baseSink)
-                Effect.ENDLESS_MOTION_EXTRACTION -> EndlessCumulativeMotionFramesFilter(baseSink)
+                Effect.ENDLESS_MOTION_EXTRACTION -> EndlessCumulativeMotionFramesFilter(
+                    baseSink,
+                    absolute = model.motionExtractAbsolute.value == true,
+                    gain = (model.motionExtractGain.value ?: 1).toFloat()
+                )
 
                 Effect.AVERAGE -> AverageFramesFilter(effectiveFrameBlending, baseSink)
                 Effect.AVERAGE_WEIGHTED_FOR_LAST -> AverageWeightedForLastFramesFilter(effectiveFrameBlending, blendBias, baseSink)
@@ -748,7 +1129,12 @@ class VideoProcessor(
                 Effect.HDR -> HDRFramesFilter(effectiveFrameBlending, baseSink)
                 Effect.TRANSITION -> TransitionFramesFilter(effectiveFrameBlending, baseSink)
                 Effect.DARKEST_PIXELS -> DarkestPixelsFramesFilter(effectiveFrameBlending, baseSink)
-                Effect.MOTION_EXTRACTION -> MotionExtractionWindowFramesFilter(effectiveFrameBlending, baseSink)
+                Effect.MOTION_EXTRACTION -> MotionExtractionWindowFramesFilter(
+                    effectiveFrameBlending,
+                    baseSink,
+                    absolute = model.motionExtractAbsolute.value == true,
+                    gain = (model.motionExtractGain.value ?: 1).toFloat()
+                )
                 Effect.MEDIAN_STACK -> MedianFramesFilter(effectiveFrameBlending, true, baseSink)
                 else -> baseSink
             }
@@ -808,19 +1194,26 @@ class VideoProcessor(
             val renderUnits = renderUnitsPerFrame * totalFramesToProcess
             job?.beginPhase(com.dan.timelapse.eta.EtaPhase.RENDER, renderUnits)
 
-            input.forEachFrame(start = actualStartFrame, step = skipFrames, progress = { current, total ->
-                if (current % 30 == 0) Log.d("VideoProcessor", "Processing frame $current of $total")
-            }) { index, total, frame ->
+            input.forEachRenderFrame(
+                start = actualStartFrame,
+                step = skipFrames,
+                targetWidth = decodeTargetWidth,
+                targetHeight = decodeTargetHeight,
+                progress = { current, total ->
+                    if (current % 30 == 0) Log.d("VideoProcessor", "Processing frame $current of $total")
+                }
+            ) { index, total, frame ->
                 Log.d("VideoProcessor", "RENDER FRAME: index=$index, total=$total, framesProcessed=$framesProcessed, encodedCount=$encodedFrameCount")
                 // Declare OUTSIDE try block so finally can see them
                 var processedFrame: Mat? = null
                 var currentFrame: Mat? = null
                 var finalFrame: Mat? = null
+                var coverageMask: Mat? = null
 
                 // THE FIX: Check cancellation at the START of each frame iteration (live check)
                 if (model.isProcessingCancelled.value == true) {
                     Log.d("VideoProcessor", "Render cancelled at frame $index")
-                    return@forEachFrame false
+                    return@forEachRenderFrame false
                 }
                 
                 // Sync to framesProcessed to prevent progress bar jumping
@@ -840,7 +1233,7 @@ class VideoProcessor(
                     }
                 }
                 
-                if (index > actualEndFrame) return@forEachFrame false
+                if (index > actualEndFrame) return@forEachRenderFrame false
 
                 // Input speed decimation. The frame source normally honours the
                 // stride itself (and skips the decode); this is the correctness
@@ -849,7 +1242,7 @@ class VideoProcessor(
                 if (!InputSpeed.keeps(index - actualStartFrame, skipFrames)) {
                     // The provider releases the delivered frame itself (framesinput
                     // contract); releasing it here would be a double release.
-                    return@forEachFrame true // Continue to next frame WITHOUT processing
+                    return@forEachRenderFrame true // Continue to next frame WITHOUT processing
                 }
                 
                 frameStartTime = System.currentTimeMillis()
@@ -858,7 +1251,7 @@ class VideoProcessor(
                 try {
                     if (!frame.empty()) {
                         // THE FIX: "None" Filter Color/Contrast Bypass
-                        val isStabilized = model.isStabilized.value == true
+                        val isStabilized = alignmentActive
                         val transform = model.transformState.value
                         val hasTransform = (transform?.rotation ?: 0) > 0 || (transform?.getAspectRatio() ?: 0f) > 0f
                         
@@ -879,7 +1272,27 @@ class VideoProcessor(
                                 val warp = plan.warpAt(stabilizationOrdinal)
                                 stabilizationOrdinal++
                                 if (warp != null) {
-                                    warpFrame(processedFrame, warp)
+                                    val outW = if (plan.expanded) plan.outputWidth else 0
+                                    val outH = if (plan.expanded) plan.outputHeight else 0
+                                    if (plan.blackEdges && supportsCoverageMask(effect)) {
+                                        val (warped, mask) = warpFrameWithCoverage(
+                                            processedFrame, warp, outW, outH,
+                                            blackEdges = plan.blackEdges
+                                        )
+                                        coverageMask = mask
+                                        warped
+                                    } else if (outW > 0) {
+                                        warpFrame(
+                                            processedFrame, warp,
+                                            outW, outH,
+                                            blackEdges = plan.blackEdges
+                                        )
+                                    } else {
+                                        warpFrame(
+                                            processedFrame, warp,
+                                            blackEdges = plan.blackEdges
+                                        )
+                                    }
                                 } else {
                                     if (!warpExhaustedLogged) {
                                         warpExhaustedLogged = true
@@ -890,6 +1303,10 @@ class VideoProcessor(
                                     }
                                     processedFrame
                                 }
+                            } else if (effect.hasBuiltInAlignment ||
+                                (!externalAlignment && alignmentActive)
+                            ) {
+                                processedFrame
                             } else {
                                 applyStabilization(processedFrame, index - actualStartFrame)
                             }
@@ -924,7 +1341,9 @@ class VideoProcessor(
                         }
 
                         Log.d("VideoProcessor", "FEEDING FRAME to consumer: encodedCount=$encodedFrameCount")
-                        framesConsumer?.consume(encodedFrameCount, finalFrame!!)
+                        framesConsumer?.consume(encodedFrameCount, finalFrame!!, coverageMask)
+                        coverageMask?.release()
+                        coverageMask = null
                         Log.d("VideoProcessor", "FRAME CONSUMED: encodedCount=$encodedFrameCount")
                         encodedFrameCount++
                         finalFrame?.release()
@@ -998,6 +1417,9 @@ class VideoProcessor(
                     } catch (_: Exception) {}
                     try {
                         finalFrame?.release()
+                    } catch (_: Exception) {}
+                    try {
+                        coverageMask?.release()
                     } catch (_: Exception) {}
                 }
                 index < total
@@ -1197,16 +1619,106 @@ class VideoProcessor(
         return bgr
     }
 
+    /**
+     * Write one still Mat. 16-bit Mats stay 16-bit for DNG/PNG/TIFF; JPEG is
+     * converted to 8-bit with 1/257 first, because OpenCV's implicit CV_16U ->
+     * CV_8U conversion clips every value >= 1 to white.
+     */
+    private fun writeStillMat(
+        mat: Mat,
+        outputFile: File,
+        format: ImageOutputFormat
+    ): Boolean {
+        return when (format) {
+            ImageOutputFormat.DNG -> {
+                val bgr = toBgrForWriting(mat)
+                try {
+                    val error = RawDecoder.writeDng(
+                        outputFile.absolutePath, bgr,
+                        model.framesInput.value?.rawMetadataSource
+                    )
+                    if (error != null) {
+                        Log.e("VideoProcessor", "DNG write failed: $error")
+                    } else {
+                        // The Finish screen displays a DNG through a sibling JPEG
+                        // (BitmapFactory has no DNG decoder).
+                        ImageFormatConverter.writePreview(bgr, outputFile)
+                    }
+                    error == null && outputFile.exists() && outputFile.length() > 0L
+                } finally {
+                    if (bgr !== mat) bgr.release()
+                }
+            }
+            ImageOutputFormat.PNG -> {
+                val bgr = toBgrForWriting(mat)
+                val params = MatOfInt(Imgcodecs.IMWRITE_PNG_COMPRESSION, 3)
+                try {
+                    Imgcodecs.imwrite(outputFile.absolutePath, bgr, params)
+                } finally {
+                    params.release()
+                    if (bgr !== mat) bgr.release()
+                }
+            }
+            ImageOutputFormat.TIFF -> {
+                val bgr = toBgrForWriting(mat)
+                val params = MatOfInt(Imgcodecs.IMWRITE_TIFF_COMPRESSION, 1)
+                try {
+                    val ok = Imgcodecs.imwrite(outputFile.absolutePath, bgr, params)
+                    // BitmapFactory has no TIFF decoder, so the Finish screen
+                    // needs the sibling preview just like the DNG branch.
+                    if (ok) ImageFormatConverter.writePreview(bgr, outputFile)
+                    ok
+                } finally {
+                    params.release()
+                    if (bgr !== mat) bgr.release()
+                }
+            }
+            ImageOutputFormat.JPEG, ImageOutputFormat.AUTO -> {
+                val eight = if (mat.depth() == CvType.CV_16U) {
+                    val converted = Mat()
+                    mat.convertTo(converted, CvType.CV_8UC3, 1.0 / 257.0)
+                    converted
+                } else mat
+                val bmp = android.graphics.Bitmap.createBitmap(
+                    eight.cols(), eight.rows(), android.graphics.Bitmap.Config.ARGB_8888
+                )
+                try {
+                    org.opencv.android.Utils.matToBitmap(eight, bmp)
+                    java.io.FileOutputStream(outputFile).use { out ->
+                        bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 100, out)
+                    }
+                    true
+                } finally {
+                    bmp.recycle()
+                    if (eight !== mat) eight.release()
+                }
+            }
+        }
+    }
+
+    private fun resolveStillFormat(
+        requestedFormat: ImageOutputFormat?,
+        outputFile: File
+    ): ImageOutputFormat {
+        val format = requestedFormat ?: ImageOutputFormat.fromExtension(outputFile.extension)
+        return when (format) {
+            ImageOutputFormat.AUTO -> ImageOutputFormat.fromExtension(outputFile.extension)
+                ?: ImageOutputFormat.JPEG
+            null -> ImageOutputFormat.JPEG
+            else -> format
+        }
+    }
+
     suspend fun renderHighResSnapshot(
         targetFrameIndex: Int,
         outputFile: java.io.File,
         requestedFormat: ImageOutputFormat? = null
     ): Boolean {
+        failureMessage = null
         val input = model.framesInput.value ?: return false
         var capturedMat: org.opencv.core.Mat? = null
 
         try {
-            stillExportMode = true
             val snapshotConsumer = object : FramesConsumer {
                 override fun start() {}
                 override fun consume(index: Int, frame: org.opencv.core.Mat) {
@@ -1227,7 +1739,7 @@ class VideoProcessor(
                 return false
             }
             if (effect.isStillOnly) {
-                failureMessage = "\"${effect.friendlyName}\" is rendered by the Clean Stack path."
+                failureMessage = "\"${effect.friendlyName}\" is rendered by its own still-image path."
                 Log.w("VideoProcessor", "Still export refused: $failureMessage (effect=$effect)")
                 return false
             }
@@ -1241,7 +1753,11 @@ class VideoProcessor(
                 Effect.ENDLESS_LIGHTEST_PIXELS -> EndlessLightestPixelsFramesFilter(snapshotConsumer)
                 Effect.ENDLESS_ADD -> EndlessAddFramesFilter(snapshotConsumer)
                 Effect.ENDLESS_DARKEST_PIXELS -> EndlessDarkestPixelsFramesFilter(snapshotConsumer)
-                Effect.ENDLESS_MOTION_EXTRACTION -> EndlessCumulativeMotionFramesFilter(snapshotConsumer)
+                Effect.ENDLESS_MOTION_EXTRACTION -> EndlessCumulativeMotionFramesFilter(
+                    snapshotConsumer,
+                    absolute = model.motionExtractAbsolute.value == true,
+                    gain = (model.motionExtractGain.value ?: 1).toFloat()
+                )
 
                 Effect.AVERAGE -> AverageFramesFilter(frameBlending, snapshotConsumer)
                 Effect.AVERAGE_WEIGHTED_FOR_LAST -> AverageWeightedForLastFramesFilter(frameBlending, blendBias, snapshotConsumer)
@@ -1251,7 +1767,12 @@ class VideoProcessor(
                 Effect.HDR -> HDRFramesFilter(frameBlending, snapshotConsumer)
                 Effect.TRANSITION -> TransitionFramesFilter(frameBlending, snapshotConsumer)
                 Effect.DARKEST_PIXELS -> DarkestPixelsFramesFilter(frameBlending, snapshotConsumer)
-                Effect.MOTION_EXTRACTION -> MotionExtractionWindowFramesFilter(frameBlending, snapshotConsumer)
+                Effect.MOTION_EXTRACTION -> MotionExtractionWindowFramesFilter(
+                    frameBlending,
+                    snapshotConsumer,
+                    absolute = model.motionExtractAbsolute.value == true,
+                    gain = (model.motionExtractGain.value ?: 1).toFloat()
+                )
                 Effect.MEDIAN_STACK -> MedianFramesFilter(frameBlending, true, snapshotConsumer)
                 else -> snapshotConsumer
             }
@@ -1261,8 +1782,6 @@ class VideoProcessor(
             
             // Reset filter chain state for a clean workspace (new instance per render, safety reset)
             resetFilterChain(framesConsumer)
-
-            framesConsumer.start()
 
             val defaultTrimRange = model.trimRange.value ?: Pair(1f, input.size.toFloat())
             val trimRange = Pair(
@@ -1274,6 +1793,7 @@ class VideoProcessor(
             val trimEndFrame = trimRange.second.toInt().coerceAtLeast(1) - 1
             val lastIndex = (input.size - 1).coerceAtLeast(0)
             val targetFrame = targetFrameIndex.coerceIn(0, lastIndex)
+            val stillFormat = resolveStillFormat(requestedFormat, outputFile)
 
             // An explicitly picked frame wins over the trim range. If it lies
             // outside the trim, scan just enough frames for the stack to fill
@@ -1291,7 +1811,65 @@ class VideoProcessor(
             val actualStartFrame = minOf(startFrame, targetFrame)
             val actualEndFrame = targetFrame
 
-            
+            // Stacked stills honour the same two-pass stabilization plan and canvas
+            // policy as video: align the picked window, crop to fill, keep a fixed
+            // frame with black edges, or expand the union canvas. Effect-owned
+            // alignment (Light Trails / HDR / Motion Extract) applies here too.
+            var stillStabilization: RenderStabilizationPlan? = null
+            val stillExternalAlignment = model.isStabilized.value == true &&
+                !effect.hasBuiltInAlignment
+            val stillEffectAlignment = if (!effect.hasBuiltInAlignment) {
+                effectAlignmentSettings(effect)
+            } else null
+            if (effect != Effect.NONE &&
+                !effect.hasBuiltInAlignment &&
+                (stillExternalAlignment || stillEffectAlignment != null)
+            ) {
+                val probe = input.getFrame(actualStartFrame)
+                val probeProcessed = if (probe != null && !probe.empty()) {
+                    applyEffects(probe)
+                } else null
+                probe?.release()
+                if (probeProcessed != null && !probeProcessed.empty()) {
+                    val pw = probeProcessed.cols()
+                    val ph = probeProcessed.rows()
+                    probeProcessed.release()
+                    stillStabilization = buildRenderPlan(
+                        input = input,
+                        startFrame = actualStartFrame,
+                        endFrame = actualEndFrame,
+                        step = 1,
+                        renderWidth = pw,
+                        renderHeight = ph,
+                        settings = if (stillExternalAlignment) null else stillEffectAlignment
+                    )
+                }
+            }
+            resetStabilizationState()
+            var stillStabilizationOrdinal = 0
+
+            // 16-bit Light Trails still: keep the RAW samples in CV_16U and
+            // accumulate max in one Mat. The video filter cannot be reused here:
+            // it emits (and the snapshot consumer copies) a full frame for every
+            // input, which is pure memory churn for a stack that only needs the
+            // final canvas. Endless is required for a full-sequence trail; the
+            // windowed Light Trails path stays 8-bit.
+            if (effect == Effect.ENDLESS_LIGHTEST_PIXELS &&
+                input.isHighBitDepth &&
+                stillFormat != ImageOutputFormat.JPEG
+            ) {
+                return renderHighBitDepthLightTrailsSnapshot(
+                    input = input,
+                    startFrame = actualStartFrame,
+                    endFrame = actualEndFrame,
+                    outputFile = outputFile,
+                    format = stillFormat,
+                    stabilizationPlan = stillStabilization
+                )
+            }
+
+            framesConsumer.start()
+
             // ==========================================
             // PATH B: LEGACY NON-MFSR PIPELINE
             // ==========================================
@@ -1299,6 +1877,13 @@ class VideoProcessor(
                 val percent = if (total > 0) ((current.toFloat() / total) * 100).toInt() else 0
                 model.updateRenderProgress(percent)
             }) { index, _, frame ->
+                // The still dialog's Cancel button sets this flag. Without a check
+                // here the old code kept decoding every frame of a long stack and the
+                // button appeared to do nothing.
+                if (model.isProcessingCancelled.value == true) {
+                    Log.i("VideoProcessor", "Still export cancelled at source frame $index")
+                    return@forEachFrame false
+                }
                 if (index > actualEndFrame) return@forEachFrame false
                 
                 val isStackingEffect = effect != Effect.NONE
@@ -1308,94 +1893,57 @@ class VideoProcessor(
                 // than the first multiple of the stride.
                 if (isStackingEffect || index == actualEndFrame) {
                     var processedFrame = applyEffects(frame)
-                    val stabilized = applyStabilization(processedFrame, index - actualStartFrame)
+                    var coverageMask: Mat? = null
+                    val plan = stillStabilization
+                    val stabilized = if (plan != null) {
+                        val warp = plan.warpAt(stillStabilizationOrdinal)
+                        stillStabilizationOrdinal++
+                        if (warp != null) {
+                            val outW = if (plan.expanded) plan.outputWidth else 0
+                            val outH = if (plan.expanded) plan.outputHeight else 0
+                            if (plan.blackEdges && supportsCoverageMask(effect)) {
+                                val (warped, mask) = warpFrameWithCoverage(
+                                    processedFrame, warp, outW, outH, plan.blackEdges
+                                )
+                                coverageMask = mask
+                                warped
+                            } else if (outW > 0) {
+                                warpFrame(processedFrame, warp, outW, outH, plan.blackEdges)
+                            } else {
+                                warpFrame(processedFrame, warp, blackEdges = plan.blackEdges)
+                            }
+                        } else {
+                            processedFrame
+                        }
+                    } else if (effect.hasBuiltInAlignment) {
+                        processedFrame
+                    } else {
+                        applyStabilization(processedFrame, index - actualStartFrame)
+                    }
                     if (stabilized.nativeObj != processedFrame.nativeObj) {
                         processedFrame.release()
                     }
                     processedFrame = stabilized
-                    framesConsumer.consume(index - actualStartFrame, processedFrame)
+                    framesConsumer.consume(index - actualStartFrame, processedFrame, coverageMask)
+                    coverageMask?.release()
                     processedFrame.release()
                 }
                 true
             }
-            framesConsumer.stop(false)
+            val cancelled = model.isProcessingCancelled.value == true
+            framesConsumer.stop(cancelled)
+            // A cancelled export must not publish a partial stack as the requested
+            // still. The previous video and its frames stay untouched and usable.
+            if (cancelled) {
+                failureMessage = null
+                return false
+            }
             
-            // Legacy Bitmap Conversion & Save. The Finish screen chooses the
-            // format; a DNG is written straight from the Mat, PNG/TIFF keep 8-bit
-            // (this path has no 16-bit source), and JPEG stays bit-identical to
-            // the old Bitmap.compress output.
+            // Legacy path: 8-bit pixels (including the 8-bit windowed Light
+            // Trails). The format writer preserves 16-bit whenever the Mat is
+            // actually 16-bit, which is how the dedicated stack below reuses it.
             capturedMat?.let { mat ->
-                val format = requestedFormat ?: ImageOutputFormat.fromExtension(outputFile.extension)
-                val saved = when (format) {
-                    ImageOutputFormat.DNG -> {
-                        // Frames are RGB; the DNG writer and Imgcodecs both read
-                        // BGR (dng_writer.cpp reads src[x*3+2] as red).
-                        val bgr = toBgrForWriting(mat)
-                        try {
-                            val error = RawDecoder.writeDng(
-                                outputFile.absolutePath, bgr,
-                                model.framesInput.value?.rawMetadataSource
-                            )
-                            if (error != null) {
-                                Log.e("VideoProcessor", "DNG write failed: $error")
-                            } else {
-                                // The Finish screen displays a DNG through a sibling JPEG
-                                // (BitmapFactory has no DNG decoder).
-                                ImageFormatConverter.writePreview(bgr, outputFile)
-                            }
-                            error == null && outputFile.exists() && outputFile.length() > 0L
-                        } finally {
-                            if (bgr !== mat) bgr.release()
-                        }
-                    }
-                    ImageOutputFormat.PNG -> {
-                        val bgr = toBgrForWriting(mat)
-                        val params = org.opencv.core.MatOfInt(
-                            Imgcodecs.IMWRITE_PNG_COMPRESSION, 3
-                        )
-                        try {
-                            Imgcodecs.imwrite(outputFile.absolutePath, bgr, params)
-                        } finally {
-                            params.release()
-                            if (bgr !== mat) bgr.release()
-                        }
-                    }
-                    ImageOutputFormat.TIFF -> {
-                        val bgr = toBgrForWriting(mat)
-                        val params = org.opencv.core.MatOfInt(
-                            Imgcodecs.IMWRITE_TIFF_COMPRESSION, 1
-                        )
-                        try {
-                            val ok = Imgcodecs.imwrite(outputFile.absolutePath, bgr, params)
-                            // BitmapFactory has no TIFF decoder, so the Finish screen
-                            // displayed "Could not load rendered image" for a perfectly
-                            // valid TIFF. Write the sibling preview it looks for, like
-                            // the DNG branch does.
-                            if (ok) ImageFormatConverter.writePreview(bgr, outputFile)
-                            ok
-                        } finally {
-                            params.release()
-                            if (bgr !== mat) bgr.release()
-                        }
-                    }
-                    ImageOutputFormat.JPEG, ImageOutputFormat.AUTO, null -> {
-                        val bmp = android.graphics.Bitmap.createBitmap(
-                            mat.cols(), mat.rows(), android.graphics.Bitmap.Config.ARGB_8888
-                        )
-                        try {
-                            org.opencv.android.Utils.matToBitmap(mat, bmp)
-                            // applyEffects() already applied the TransformState rotation to the
-                            // Mat. Rotating the bitmap again here exported 90/180/270-degree
-                            // stills upside down or sideways.
-                            java.io.FileOutputStream(outputFile).use { out ->
-                                bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 100, out)
-                            }
-                            true
-                        } finally {
-                            bmp.recycle()
-                        }
-                    }
-                }
+                val saved = writeStillMat(mat, outputFile, stillFormat)
                 mat.release()
                 return saved
             }
@@ -1403,10 +1951,205 @@ class VideoProcessor(
         } catch (e: Exception) {
             Log.e("VideoProcessor", "Deep render failed", e)
         } finally {
-            stillExportMode = false
             capturedMat?.release()
         }
         return false
+    }
+
+    /**
+     * 16-bit Light Trails still stack.
+     *
+     * Uses [FramesInput.getFrame16] with fixed exposure so camera RAW frames are
+     * developed with LibRaw auto-bright disabled: every frame stays on one scale,
+     * and a hazy early frame cannot win [Core.max] with a brighter sky. An 8-bit
+     * source (or a frame whose 16-bit decode is unavailable) is promoted with
+     * x257; it gains no precision, but the accumulator type stays consistent.
+     *
+     * One Mat is the whole stack. The video filter cannot be reused here: it
+     * emits, and the snapshot consumer copies, a full frame for every input,
+     * which is pure memory churn for a still that only needs the final canvas.
+     *
+     * The same two-pass stabilization plan and canvas policy apply here too;
+     * Light Trails is a per-pixel max, so black unobserved margins from an
+     * expanded/fixed canvas never dilute valid samples.
+     */
+    private suspend fun renderHighBitDepthLightTrailsSnapshot(
+        input: FramesInput,
+        startFrame: Int,
+        endFrame: Int,
+        outputFile: File,
+        format: ImageOutputFormat,
+        stabilizationPlan: RenderStabilizationPlan? = null
+    ): Boolean {
+        val accumulator = Mat()
+        val total = (endFrame - startFrame + 1).coerceAtLeast(1)
+        var decoded = 0
+        var fallbacks8 = 0
+        // The common star-trail case has no rotation or crop. applyEffects()
+        // clones unconditionally, so skip it there and let Core.max read the
+        // decoded frame directly; at 12 MP that saves a 72 MB copy per input.
+        val transformState = model.transformState.value ?: MainViewModel.TransformState()
+        val needsTransform = transformState.rotation != 0 || transformState.getAspectRatio() != null
+
+        fun reportProgress(current: Int) {
+            model.updateRenderProgress((current * 100) / total)
+            onProgress?.invoke(current, total)
+        }
+
+        var warpOrdinal = 0
+        try {
+            for (index in startFrame..endFrame) {
+                // Cancelable mid-stack: the still dialog's Cancel button sets this.
+                if (model.isProcessingCancelled.value == true) {
+                    Log.i("VideoProcessor", "16-bit Light Trails still cancelled at frame $index")
+                    return false
+                }
+                val current = index - startFrame + 1
+                val source16 = input.getFrame16(index, fixedExposure = true)
+                val frame: Mat
+                if (source16 != null &&
+                    source16.depth() == CvType.CV_16U &&
+                    source16.channels() == 3
+                ) {
+                    frame = source16
+                } else {
+                    source16?.release()
+                    val eight = input.getFrame(index)
+                    if (eight == null) {
+                        Log.w(
+                            "VideoProcessor",
+                            "16-bit Light Trails: frame $index is undecodable, skipping"
+                        )
+                        reportProgress(current)
+                        continue
+                    }
+                    val promoted = promoteTo16BitRgb(eight)
+                    eight.release()
+                    if (promoted == null) {
+                        Log.w(
+                            "VideoProcessor",
+                            "16-bit Light Trails: frame $index has an unsupported layout, skipping"
+                        )
+                        reportProgress(current)
+                        continue
+                    }
+                    fallbacks8++
+                    frame = promoted
+                }
+
+                try {
+                    if (frame.empty()) {
+                        Log.w(
+                            "VideoProcessor",
+                            "16-bit Light Trails: frame $index decoded empty, skipping"
+                        )
+                        reportProgress(current)
+                        continue
+                    }
+                    val transformed = if (needsTransform) applyEffects(frame) else frame
+                    var processed = transformed
+                    var warpedOwned: Mat? = null
+                    try {
+                        if (processed.empty()) {
+                            Log.w(
+                                "VideoProcessor",
+                                "16-bit Light Trails: frame $index produced an empty Mat"
+                            )
+                            reportProgress(current)
+                            continue
+                        }
+                        val plan = stabilizationPlan
+                        if (plan != null) {
+                            val warp = plan.warpAt(warpOrdinal)
+                            warpOrdinal++
+                            if (warp != null) {
+                                val outW = if (plan.expanded) plan.outputWidth else 0
+                                val outH = if (plan.expanded) plan.outputHeight else 0
+                                val warped = if (outW > 0) {
+                                    warpFrame(processed, warp, outW, outH, plan.blackEdges)
+                                } else {
+                                    warpFrame(processed, warp, blackEdges = plan.blackEdges)
+                                }
+                                if (warped.nativeObj != processed.nativeObj) {
+                                    warpedOwned = warped
+                                    processed = warped
+                                }
+                            }
+                        }
+                        if (accumulator.empty()) {
+                            processed.copyTo(accumulator)
+                        } else {
+                            Core.max(accumulator, processed, accumulator)
+                        }
+                    } finally {
+                        warpedOwned?.release()
+                        if (transformed !== frame) transformed.release()
+                    }
+                } finally {
+                    frame.release()
+                }
+
+                decoded++
+                reportProgress(current)
+            }
+
+            if (accumulator.empty()) {
+                failureMessage = "No frames could be decoded for the 16-bit Light Trails still."
+                return false
+            }
+            if (model.isProcessingCancelled.value == true) {
+                // Never write a partial trail over the requested still.
+                return false
+            }
+            Log.i(
+                "VideoProcessor",
+                "16-bit Light Trails still: decoded=$decoded/$total, " +
+                    "8-bitFallbacks=$fallbacks8, ${accumulator.cols()}x${accumulator.rows()} " +
+                    "depth=${accumulator.depth()}, format=$format"
+            )
+            val saved = writeStillMat(accumulator, outputFile, format)
+            if (!saved) {
+                failureMessage = "Could not write the 16-bit Light Trails still."
+            }
+            return saved
+        } catch (e: Exception) {
+            Log.e("VideoProcessor", "16-bit Light Trails still failed", e)
+            failureMessage = "16-bit Light Trails failed: ${e.message ?: e.javaClass.simpleName}"
+            return false
+        } finally {
+            accumulator.release()
+        }
+    }
+
+    /** Promote an 8-bit RGB frame to CV_16UC3 without inventing 16-bit detail. */
+    private fun promoteTo16BitRgb(eight: Mat): Mat? {
+        var rgb: Mat? = null
+        val sixteen = Mat()
+        return try {
+            val source: Mat = when (eight.channels()) {
+                3 -> eight
+                1 -> Mat().also {
+                    rgb = it
+                    Imgproc.cvtColor(eight, it, Imgproc.COLOR_GRAY2RGB)
+                }
+                4 -> Mat().also {
+                    rgb = it
+                    Imgproc.cvtColor(eight, it, Imgproc.COLOR_RGBA2RGB)
+                }
+                else -> {
+                    sixteen.release()
+                    return null
+                }
+            }
+            source.convertTo(sixteen, CvType.CV_16UC3, 257.0)
+            sixteen
+        } catch (e: Exception) {
+            Log.w("VideoProcessor", "8-bit -> 16-bit promotion failed", e)
+            sixteen.release()
+            null
+        } finally {
+            rgb?.release()
+        }
     }
 
     private fun experimentalPostProcess(rawFile: File, refinedFile: File): Boolean {

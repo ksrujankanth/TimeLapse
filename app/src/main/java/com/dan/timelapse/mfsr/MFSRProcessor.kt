@@ -195,6 +195,17 @@ class MFSRProcessor private constructor(
      */
     var outputTransform: com.dan.timelapse.MainViewModel.TransformState? = null
 
+    /** Canvas policy from the Transform tab (unified for built-in alignment effects). */
+    var canvasMode: com.dan.timelapse.stabilization.StabilizationCanvasMode =
+        com.dan.timelapse.stabilization.StabilizationCanvasMode.CROP_TO_FILL
+    var cropOverflow: com.dan.timelapse.stabilization.StabilizationCropOverflow =
+        com.dan.timelapse.stabilization.StabilizationCropOverflow.EXPAND_CANVAS
+    var maxCropZoom: Double =
+        com.dan.timelapse.stabilization.DEFAULT_CROP_ZOOM.toDouble()
+
+    /** Studio "Enhance detail" switch: adaptive two-scale sharpening (default on). */
+    var detailEnhanceEnabled: Boolean = true
+
     /**
      * @return the transformed clone, or null when the transform is identity.
      * The caller owns the returned Mat.
@@ -317,6 +328,11 @@ class MFSRProcessor private constructor(
             if (totalFrames <= 0) {
                 failureMessage = "The selected source has no frames."
                 Log.e(TAG, "Source has no frames")
+                return false
+            }
+            if (totalFrames < 2) {
+                failureMessage = "Super Resolution needs at least 2 frames."
+                Log.e(TAG, "Refused: only $totalFrames frame available")
                 return false
             }
 
@@ -518,7 +534,6 @@ class MFSRProcessor private constructor(
                 (frameStats.size * 0.9).toInt().coerceAtMost(frameStats.size - 1)
             ]
             val spreadRatio = if (medianMse > 1.0) p90Mse / medianMse else 1.0
-            val medianBrightness = frameStats.map { it.brightness }.sorted()[frameStats.size / 2]
 
             val adaptiveBudget = when {
                 spreadRatio < 1.5 -> (maxContributingFrames * 1.5).toInt()
@@ -594,6 +609,7 @@ class MFSRProcessor private constructor(
                 Log.e(TAG, "Failed to create MFSR engine")
                 return false
             }
+            MFSRNative.setDetailEnabled(enginePtr, detailEnhanceEnabled)
             // True 16-bit fusion: pass 2 supplies CV_16U frames and the engine emits
             // CV_16UC3. The anchor above is still 8-bit, which is what the motion gate
             // samples, so every gate threshold keeps its calibrated units.
@@ -603,7 +619,7 @@ class MFSRProcessor private constructor(
                 Log.i(TAG, "16-bit fusion enabled (CV_16U samples -> CV_16UC3 output)")
             }
 
-            MFSRNative.setSceneStats(enginePtr, medianMse, p90Mse, spreadRatio, medianBrightness)
+            MFSRNative.setSceneStats(enginePtr, spreadRatio)
 
             // STEP 5: PASS 1 — align, gate, measure photometry
             val framesToProcess = selectedIndices.size
@@ -725,6 +741,66 @@ class MFSRProcessor private constructor(
             )
             eta?.planUnits(com.dan.timelapse.eta.EtaPhase.FINALIZE, outputMp)
             eta?.planUnits(com.dan.timelapse.eta.EtaPhase.SAVE, outputMp)
+
+            // Apply the Transform-tab canvas policy using the accepted frame
+            // transforms from pass 1. Same Crop to fill / Fixed frame / Expand
+            // canvas semantics as video stabilization and Clean/Star Stack.
+            val anchorW = anchorMat.cols()
+            val anchorH = anchorMat.rows()
+            val rawTransforms = MFSRNative.getStoredTransforms(enginePtr)
+            val transforms = ArrayList<com.dan.timelapse.stabilization.Affine>(
+                rawTransforms.size / 6
+            )
+            var tIdx = 0
+            while (tIdx + 5 < rawTransforms.size) {
+                transforms.add(
+                    com.dan.timelapse.stabilization.Affine(
+                        rawTransforms[tIdx].toDouble(), rawTransforms[tIdx + 1].toDouble(),
+                        rawTransforms[tIdx + 2].toDouble(), rawTransforms[tIdx + 3].toDouble(),
+                        rawTransforms[tIdx + 4].toDouble(), rawTransforms[tIdx + 5].toDouble()
+                    )
+                )
+                tIdx += 6
+            }
+            val scaleOutputMp = outputMp
+            val canvasPlan = com.dan.timelapse.stabilization.StackCanvasMath.plan(
+                width = anchorW,
+                height = anchorH,
+                transforms = transforms,
+                mode = canvasMode,
+                maxCropZoom = maxCropZoom,
+                cropOverflow = cropOverflow,
+                pixelScale = renderScale.toDouble()
+            )
+            val canvasOutW = kotlin.math.round(canvasPlan.outputWidth * renderScale.toDouble())
+                .toInt().coerceAtLeast(1)
+            val canvasOutH = kotlin.math.round(canvasPlan.outputHeight * renderScale.toDouble())
+                .toInt().coerceAtLeast(1)
+            val canvasSet = MFSRNative.setCanvasTransform(
+                enginePtr,
+                com.dan.timelapse.stabilization.StackCanvasMath.rowMajor(
+                    canvasPlan.canvasTransform
+                ),
+                canvasOutW,
+                canvasOutH
+            )
+            Log.i(
+                TAG,
+                "Canvas: mode=$canvasMode ${canvasOutW}x$canvasOutH " +
+                    "expanded=${canvasPlan.expanded} scaledDown=${canvasPlan.scaledDown} " +
+                    "zoom=${"%.3f".format(canvasPlan.zoom)} " +
+                    "required=${"%.3f".format(canvasPlan.requiredZoom)} " +
+                    "blackEdges=${canvasPlan.blackEdges} set=$canvasSet"
+            )
+            outputMp = canvasOutW.toDouble() * canvasOutH.toDouble() / 1_000_000.0
+            if (kotlin.math.abs(outputMp - scaleOutputMp) > 1e-9) {
+                eta?.planUnits(
+                    com.dan.timelapse.eta.EtaPhase.FUSE,
+                    selectedIndices.size * (inputMp + outputMp)
+                )
+                eta?.planUnits(com.dan.timelapse.eta.EtaPhase.FINALIZE, outputMp)
+                eta?.planUnits(com.dan.timelapse.eta.EtaPhase.SAVE, outputMp)
+            }
 
             // The baseline is rendered at the final scale. anchorMat stays alive until
             // here (one frame) because the engine cloned it at createEngine.

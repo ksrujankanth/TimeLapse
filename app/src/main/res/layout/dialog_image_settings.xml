@@ -62,19 +62,11 @@
                 android:textSize="15sp" />
 
             <com.google.android.material.radiobutton.MaterialRadioButton
-                android:id="@+id/formatDng"
+                android:id="@+id/formatJpeg"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:minHeight="48dp"
-                android:text="@string/format_dng"
-                android:textSize="15sp" />
-
-            <com.google.android.material.radiobutton.MaterialRadioButton
-                android:id="@+id/formatTiff"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:minHeight="48dp"
-                android:text="@string/format_tiff"
+                android:text="@string/format_jpeg"
                 android:textSize="15sp" />
 
             <com.google.android.material.radiobutton.MaterialRadioButton
@@ -86,13 +78,37 @@
                 android:textSize="15sp" />
 
             <com.google.android.material.radiobutton.MaterialRadioButton
-                android:id="@+id/formatJpeg"
+                android:id="@+id/formatDng"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:minHeight="48dp"
-                android:text="@string/format_jpeg"
-                android:textSize="15sp" />
+                android:text="@string/format_dng"
+                android:textSize="15sp"
+                android:visibility="gone" />
+
+            <com.google.android.material.radiobutton.MaterialRadioButton
+                android:id="@+id/formatTiff"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:text="@string/format_tiff"
+                android:textSize="15sp"
+                android:visibility="gone" />
         </RadioGroup>
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnMoreFormats"
+            style="@style/Widget.TimeLapse.Button.Dialog"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/format_more" />
+
+        <TextView
+            android:id="@+id/textFormatHelper"
+            style="@style/TextAppearance.TimeLapse.Helper"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp" />
 
         <LinearLayout
             android:id="@+id/rowPickFrame"

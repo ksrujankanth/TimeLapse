@@ -5,7 +5,11 @@ import org.opencv.core.Mat
 import org.opencv.core.Scalar
 
 // For Effect.ENDLESS_MOTION_EXTRACTION (video output: diff between very first frame and current frame)
-class EndlessCumulativeMotionFramesFilter(nextConsumer: FramesConsumer) : FramesFilter(nextConsumer) {
+class EndlessCumulativeMotionFramesFilter(
+    nextConsumer: FramesConsumer,
+    private val absolute: Boolean = false,
+    private val gain: Float = 1f
+) : FramesFilter(nextConsumer) {
     private var firstEverFrame: Mat? = null
     private val outputFrame = Mat()
 
@@ -32,7 +36,9 @@ class EndlessCumulativeMotionFramesFilter(nextConsumer: FramesConsumer) : Frames
                 outputFrame.setTo(Scalar(127.0, 127.0, 127.0))
             } else {
                 // Diff currentFrame - firstEverFrame using wrapper for proper error handling
-                ImageTools.generateMotionExtractionFrame(frame, firstEverFrame!!, outputFrame)
+                ImageTools.generateMotionExtractionFrame(
+                    frame, firstEverFrame!!, outputFrame, absolute, gain
+                )
             }
         }
         next(index, outputFrame)

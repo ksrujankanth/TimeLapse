@@ -50,13 +50,30 @@ object ImageFormatRules {
      *   camera RAW -> DNG (the "RAW in, high-bit-depth out" default)
      *   16-bit TIFF/PNG -> PNG (the behaviour this app shipped before format choice)
      *   anything else -> JPEG
+     *
+     * [preferTiffForHighBitTrail] is the 16-bit Light Trails still exception.
+     * The stack is already demosaiced, sRGB-gamma data; a LinearRaw DNG would be
+     * interpreted as linear and may get a second tone curve in a RAW editor.
+     * A 16-bit TIFF carries the same precision and is the predictable interchange.
+     *
+     * [preferTiffForStarStack] prefers TIFF over DNG for a Star Stack from RAW or
+     * high-bit-depth photos (the result is display-encoded, not camera-linear).
+     * Ordinary JPEG bursts keep the AUTO -> JPEG rule so regular users are not
+     * surprised by a TIFF file; TIFF/PNG remain explicit choices in the UI.
      */
     fun resolve(
         requested: ImageOutputFormat,
         sourceIsRaw: Boolean,
-        sourceIsHighBitDepth: Boolean
+        sourceIsHighBitDepth: Boolean,
+        preferTiffForHighBitTrail: Boolean = false,
+        preferTiffForStarStack: Boolean = false
     ): ImageOutputFormat = when {
         requested != ImageOutputFormat.AUTO -> requested
+        // Star Stack from RAW/high-bit input is display-encoded, not camera-linear.
+        // From an ordinary JPEG burst AUTO stays JPEG (the regular-user default).
+        preferTiffForStarStack && (sourceIsRaw || sourceIsHighBitDepth) ->
+            ImageOutputFormat.TIFF
+        preferTiffForHighBitTrail && sourceIsHighBitDepth -> ImageOutputFormat.TIFF
         sourceIsRaw -> ImageOutputFormat.DNG
         sourceIsHighBitDepth -> ImageOutputFormat.PNG
         else -> ImageOutputFormat.JPEG

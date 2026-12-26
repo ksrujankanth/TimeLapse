@@ -43,6 +43,7 @@ import kotlin.math.sin
  *  - DARKEST_PIXELS        min filter              -> subject erased, frame darker
  *  - MOTION_EXTRACTION     0.5*(cur-prev)+127.5    -> mid-grey field + signed edges
  *  - MEDIAN_STACK          median                  -> subject erased, brightness kept
+ *  - CLEAN_STACK           aligned frames merge    -> ghost frames converge, subject rejected
  *  - SUPER_RESOLUTION      sub-pixel stack         -> ghosts converge, grid resolves
  *
  * The moving subject is a bright object crossing a dark landscape on purpose: a
@@ -528,6 +529,10 @@ class EffectPreviewView @JvmOverloads constructor(
 
             Effect.SUPER_RESOLUTION -> drawSuperResolution(c, t)
 
+            Effect.STAR_STACK -> drawStarStack(c, t)
+
+            Effect.CLEAN_STACK -> drawCleanStack(c, t)
+
             Effect.DIFFERENCE -> drawDifference(c, t)
 
             else -> {
@@ -567,6 +572,50 @@ class EffectPreviewView @JvmOverloads constructor(
         paint.alpha = 215
         if (path.op(auxPath, Path.Op.DIFFERENCE)) c.drawPath(path, paint)
         paint.strokeWidth = 1f
+        paint.alpha = 255
+        drawForeground(c)
+    }
+
+    /**
+     * Clean Stack aligns N frames and keeps a per-pixel Tukey-weighted mean, so the
+     * signature is the ALIGNMENT itself: several offset copies of the same frame
+     * converge onto one crisp, low-noise result. Anything that did not sit still
+     * (a passer-by) is rejected rather than smeared into a trail.
+     */
+    private fun drawCleanStack(c: Canvas, t: Float) {
+        drawBackdrop(c)
+
+        // One converge per loop, then the merged frame holds briefly.
+        val cycle = (t / 0.75f).coerceIn(0f, 1f)
+        val spread = (1f - cycle) * 9f
+        val cx = 110f
+        val cy = 40f
+        val hw = 44f
+        val hh = 27f
+
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 1.4f
+        paint.shader = null
+        paint.color = Color.WHITE
+        for (i in 0 until 4) {
+            val a = i * (twoPi / 4f)
+            val dx = cos(a) * spread
+            val dy = sin(a) * spread * 0.55f
+            // Ghost copies fade as they land, so the final state is one frame.
+            paint.alpha = ((1f - cycle) * 78f).toInt().coerceIn(0, 255)
+            if (paint.alpha == 0) continue
+            c.drawRoundRect(
+                cx - hw + dx, cy - hh + dy,
+                cx + hw + dx, cy + hh + dy,
+                5f, 5f, paint
+            )
+        }
+
+        // The aligned result: bright, even, and free of the moving subject.
+        paint.style = Paint.Style.FILL
+        paint.color = cSun
+        paint.alpha = (70 + 185f * cycle).toInt().coerceIn(0, 255)
+        c.drawRoundRect(cx - hw, cy - hh, cx + hw, cy + hh, 5f, 5f, paint)
         paint.alpha = 255
         drawForeground(c)
     }
@@ -869,8 +918,51 @@ class EffectPreviewView @JvmOverloads constructor(
         paint.style = Paint.Style.FILL
     }
 
-    private fun drawSparkle(c: Canvas, x: Float, y: Float, r: Float, k: Float, tint: Int) {
+    /**
+     * Deep-sky star stack: a dark neutral sky with tight, coloured stars. The
+     * constellation lines exist only to make the tile read as "stars aligned",
+     * which is the actual operation.
+     */
+    private fun drawStarStack(c: Canvas, t: Float) {
         paint.style = Paint.Style.FILL
+        paint.shader = cachedGradient(verticalKey(17, 0f, LH)) {
+            LinearGradient(
+                0f, 0f, 0f, LH,
+                intArrayOf(0xFF05070E.toInt(), 0xFF0A101C.toInt(), 0xFF182333.toInt()),
+                floatArrayOf(0f, 0.58f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        c.drawRect(0f, 0f, LW, LH, paint)
+        paint.shader = null
+
+        // Faint sodium skyglow at the horizon, already much darker than the source.
+        paint.color = 0x223A4A66
+        c.drawRect(0f, LH * 0.82f, LW, LH, paint)
+
+        for (i in sparkles.indices) {
+            val s = sparkles[i]
+            val k = 0.55f + 0.45f * sin(twoPi * (s[2] + t * 0.6f))
+            drawSparkle(c, s[0], s[1], 0.8f + 1.7f * k, 0.25f + 0.75f * k, sparkleTints[i % 3])
+        }
+
+        // A short constellation line: the alignment step made visible.
+        paint.style = Paint.Style.STROKE
+        paint.shader = null
+        paint.strokeWidth = 0.65f
+        paint.color = 0xFF9FB6D9.toInt()
+        paint.alpha = 80
+        path.rewind()
+        path.moveTo(sparkles[0][0], sparkles[0][1])
+        path.lineTo(sparkles[3][0], sparkles[3][1])
+        path.lineTo(sparkles[6][0], sparkles[6][1])
+        path.lineTo(sparkles[9][0], sparkles[9][1])
+        c.drawPath(path, paint)
+        paint.style = Paint.Style.FILL
+        paint.alpha = 255
+    }
+
+    private fun drawSparkle(c: Canvas, x: Float, y: Float, r: Float, k: Float, tint: Int) {        paint.style = Paint.Style.FILL
         paint.shader = null
         paint.color = tint
 

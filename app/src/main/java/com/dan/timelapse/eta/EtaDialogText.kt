@@ -24,7 +24,10 @@ object EtaDialogText {
         // Header-only read: 20-30x cheaper than a decode. Sharing LOAD's prior
         // made a 0.1 s probe of 120 images claim "~5s left".
         status.startsWith("Probing", ignoreCase = true) -> EtaPhase.PROBE
-        status.startsWith("Verifying", ignoreCase = true) -> EtaPhase.LOAD
+        // The baseline verify is the second half of the same probe: its counters
+        // continue from the header pass, so it must stay in the same phase or the
+        // bar would start a new sweep for it.
+        status.startsWith("Verifying", ignoreCase = true) -> EtaPhase.PROBE
         status.startsWith("Copying", ignoreCase = true) -> EtaPhase.LOAD
         status.startsWith("Listing", ignoreCase = true) -> EtaPhase.FILTER
         else -> EtaPhase.FILTER

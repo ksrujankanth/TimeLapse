@@ -17,4 +17,15 @@ class LightestPixelsFramesFilter(val size: Int, nextConsumer: FramesConsumer)
         ImageTools.mergeLightestPixels(frames, outputFrame)
         next(index, outputFrame)
     }
+
+    override fun consumeMasked(
+        index: Int,
+        removedFrame: Mat,
+        removedMask: Mat?,
+        frames: List<Mat>,
+        masks: List<Mat?>
+    ) {
+        MaskedStackOps.mergeExtremeMasked(frames, masks, takeMax = true, output = outputFrame)
+        next(index, outputFrame)
+    }
 }

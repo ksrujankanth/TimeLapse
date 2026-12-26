@@ -122,7 +122,11 @@ class VideoFrameSource(
     }
 
     private fun getFrameAtTimeMs(index: Int): Long {
-        return (index / fps * 1_000_000).toLong()
+        // Must scale in floating point: `index / fps * 1_000_000` divided as Ints
+        // truncates to whole seconds, so every frame in the same second (and every
+        // frame of a clip shorter than 1 s) resolved to the same sample on the
+        // getFrameAtTime fallback. A picked anchor then rendered a different frame.
+        return com.dan.timelapse.utils.FrameTime.frameIndexToMicros(index, fps)
     }
 
     private fun bitmapToRgbMat(bitmap: Bitmap): Mat? {

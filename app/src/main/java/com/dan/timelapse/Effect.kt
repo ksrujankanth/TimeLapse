@@ -23,7 +23,8 @@ enum class Effect {
     DIFFERENCE,
     ENDLESS_DIFFERENCE,
     SUPER_RESOLUTION,
-    CLEAN_STACK;
+    CLEAN_STACK,
+    STAR_STACK;
 
     val supportsEndless: Boolean
         get() = when(this) {
@@ -115,14 +116,79 @@ enum class Effect {
             DIFFERENCE, ENDLESS_DIFFERENCE -> "Difference"
             SUPER_RESOLUTION -> "Super Resolution"
             CLEAN_STACK -> "Clean Stack"
+            STAR_STACK -> "Star Stack"
         }
 
     /**
-     * True for effects that consume a still sequence and write one image. Video
-     * renders must refuse these instead of falling through to an unprocessed encode.
+     * Lowest Intensity value the renderer accepts for this effect.
+     *
+     * Clean Stack needs at least 8 aligned frames; offering 2 to 7 in the slider
+     * was a lie because the processor silently coerces them upward.
+     */
+    val minIntensity: Int
+        get() = when (this) {
+            CLEAN_STACK -> com.dan.timelapse.clean.CleanStackProcessor.MIN_FRAMES
+            else -> 2
+        }
+
+    /**
+     * True when the renderer reads `frameBlending` (the Intensity slider).
+     *
+     * - Standard windowed stacks and Transition use it as the window size.
+     * - Clean Stack and Star Stack use it as their maximum frame count.
+     * - NONE, Super Resolution and the ENDLESS_* accumulators ignore it, so
+     *   their slider must be hidden rather than left greyed out.
+     */
+    val usesIntensity: Boolean
+        get() = usesStackWindow ||
+            this == TRANSITION ||
+            this == CLEAN_STACK ||
+            this == STAR_STACK
+
+    /**
+     * True when the renderer ignores Input speed and consumes every frame.
+     *
+     * Super Resolution needs the full burst for sub-pixel phase coverage; Star
+     * Stack needs it for signal-to-noise; Clean Stack is a still export and a still
+     * export is never decimated (`CleanStackProcessor` reads every source frame in
+     * its window). This is a property of the work, not of the UI:
+     * `InputSpeed.strideFor`, the ViewModel's applicability check and the Studio
+     * speed note all read this one flag. Clean Stack used to be missing from it, so
+     * its speed slider changed nothing and, at high speeds, shrank the Intensity cap
+     * through a delivered count the renderer never used.
+     */
+    val ignoresInputSpeed: Boolean
+        get() = this == SUPER_RESOLUTION || this == STAR_STACK || this == CLEAN_STACK
+
+    /**
+     * True for effects that produce a single still image. Clean Stack, Star Stack
+     * and Super Resolution all write one image regardless of whether the source is
+     * a video or a photo sequence. The regular video renderer must refuse them
+     * instead of falling through to an unprocessed encode, and the Finish sheet
+     * hides "Export all frames" because there is no rendered frame sequence.
      */
     val isStillOnly: Boolean
-        get() = this == CLEAN_STACK
+        get() = this == CLEAN_STACK || this == STAR_STACK ||
+            this == SUPER_RESOLUTION
+
+    /**
+     * Smallest input frame count this effect can render. Single-image NONE works
+     * on one frame; every stacking, transition and built-in-alignment effect needs
+     * at least two frames, and Clean Stack needs its processor floor of eight.
+     */
+    val minimumFrames: Int
+        get() = when (this) {
+            NONE -> 1
+            CLEAN_STACK -> com.dan.timelapse.clean.CleanStackProcessor.MIN_FRAMES
+            else -> 2
+        }
+
+    /**
+     * True when the effect's processor has its own frame alignment. External
+     * stabilization controls must be GONE for these effects.
+     */
+    val hasBuiltInAlignment: Boolean
+        get() = this == SUPER_RESOLUTION || this == CLEAN_STACK || this == STAR_STACK
 
     companion object {
         /**
@@ -134,16 +200,17 @@ enum class Effect {
         val UI_ORDER: List<Effect> = listOf(
             NONE,
             AVERAGE,
-            AVERAGE_WEIGHTED_FOR_LAST,
-            AVERAGE_WEIGHTED_FOR_LIGHT,
+            MEDIAN_STACK,
+            DARKEST_PIXELS,
             LIGHTEST_PIXELS,
             ADD,
+            AVERAGE_WEIGHTED_FOR_LAST,
+            AVERAGE_WEIGHTED_FOR_LIGHT,
+            MOTION_EXTRACTION,
             HDR,
             TRANSITION,
-            DARKEST_PIXELS,
-            MOTION_EXTRACTION,
-            MEDIAN_STACK,
             CLEAN_STACK,
+            STAR_STACK,
             SUPER_RESOLUTION
         )
     }

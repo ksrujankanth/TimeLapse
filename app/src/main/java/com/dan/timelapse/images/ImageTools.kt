@@ -58,8 +58,16 @@ class ImageTools {
             }
         }
 
-        // Pure Kotlin implementation for motion extraction - no JNI dependency
-        fun generateMotionExtractionFrame(currentFrame: Mat, previousFrame: Mat, outputFrame: Mat) {
+        // Pure Kotlin implementation for motion extraction - no JNI dependency.
+        // signed (default): diff*0.5*gain + 127.5 grey-centred, the original look;
+        // absolute: |current - previous| * gain on a black background.
+        fun generateMotionExtractionFrame(
+            currentFrame: Mat,
+            previousFrame: Mat,
+            outputFrame: Mat,
+            absolute: Boolean = false,
+            gain: Float = 1f
+        ) {
             val current16S = Mat()
             val previous16S = Mat()
             val diff16S = Mat()
@@ -68,12 +76,18 @@ class ImageTools {
                 // Convert to 16-bit signed to safely handle negative subtraction values
                 currentFrame.convertTo(current16S, org.opencv.core.CvType.CV_16SC3)
                 previousFrame.convertTo(previous16S, org.opencv.core.CvType.CV_16SC3)
-                
-                // Perform the subtraction
-                org.opencv.core.Core.subtract(current16S, previous16S, diff16S)
-                
-                // Convert back to 8-bit with 0.5 scaling and 127.5 grey offset
-                diff16S.convertTo(outputFrame, org.opencv.core.CvType.CV_8UC3, 0.5, 127.5)
+                val safeGain = gain.coerceIn(0.25f, 16f).toDouble()
+
+                if (absolute) {
+                    org.opencv.core.Core.absdiff(current16S, previous16S, diff16S)
+                    diff16S.convertTo(outputFrame, org.opencv.core.CvType.CV_8UC3, safeGain, 0.0)
+                } else {
+                    org.opencv.core.Core.subtract(current16S, previous16S, diff16S)
+                    // 0.5 scaling and 127.5 grey offset; gain amplifies the difference.
+                    diff16S.convertTo(
+                        outputFrame, org.opencv.core.CvType.CV_8UC3, 0.5 * safeGain, 127.5
+                    )
+                }
             } catch (e: Exception) {
                 Log.e("ImageTools", "generateMotionExtractionFrame failed", e)
             } finally {
@@ -125,6 +139,17 @@ class ImageTools {
             }
         }
 
+        fun calculateMedianFrameMasked(frames: List<Mat>, masks: List<Mat?>, outputFrame: Mat) {
+            if (frames.isEmpty()) return
+            try {
+                val frameAddresses = LongArray(frames.size) { i -> frames[i].nativeObj }
+                val maskAddresses = LongArray(frames.size) { i -> masks.getOrNull(i)?.nativeObj ?: 0L }
+                calculateMedianFrameMaskedNative(frameAddresses, maskAddresses, outputFrame.nativeObj)
+            } catch (e: Exception) {
+                Log.e("ImageTools", "calculateMedianFrameMasked failed", e)
+            }
+        }
+
         fun accumulateMedian(median: Mat, frame: Mat) {
             try {
                 accumulateMedianNative(median.nativeObj, frame.nativeObj)
@@ -171,6 +196,7 @@ class ImageTools {
         external fun mergeLightestPixelsNative(images: LongArray, output: Long)
         external fun mergeDarkestPixelsNative(images: LongArray, output: Long)
         external fun calculateMedianFrameNative(sourceFramesAddrs: LongArray, outputFrameAddr: Long)
+        external fun calculateMedianFrameMaskedNative(sourceFramesAddrs: LongArray, masksAddrs: LongArray, outputFrameAddr: Long)
         external fun accumulateMedianNative(medianAddr: Long, frameAddr: Long)
         external fun processEndlessMedianStripNative(inputBuffer: ByteBuffer, outputBuffer: ByteBuffer, width: Int, stripHeight: Int, frameCount: Int)
         external fun dropAlphaChannelNative(rgbaAddr: Long, rgbAddr: Long)

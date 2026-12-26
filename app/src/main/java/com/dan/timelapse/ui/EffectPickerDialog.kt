@@ -70,7 +70,12 @@ object EffectPickerDialog {
         }
     }
 
-    fun show(context: Context, selectedIndex: Int, onPick: (Int) -> Unit) {
+    fun show(
+        context: Context,
+        selectedIndex: Int,
+        unavailableReason: (Effect) -> String? = { null },
+        onPick: (Int) -> Unit
+    ) {
         val dialog = Dialog(context)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
 
@@ -153,7 +158,7 @@ object EffectPickerDialog {
             }, CONFIRM_HOLD_MS)
         }
 
-        buildGrid(context, root.findViewById(R.id.effectGrid), selectedIndex, accent, cells) { index ->
+        buildGrid(context, root.findViewById(R.id.effectGrid), selectedIndex, accent, cells, unavailableReason) { index ->
             confirm(index)
         }
 
@@ -201,6 +206,7 @@ object EffectPickerDialog {
         selectedIndex: Int,
         accent: Int,
         cells: MutableList<Cell>,
+        unavailableReason: (Effect) -> String?,
         onPick: (Int) -> Unit
     ) {
         val density = context.resources.displayMetrics.density
@@ -245,6 +251,7 @@ object EffectPickerDialog {
                     name = names.getOrElse(index) { "" },
                     selected = index == selectedIndex,
                     accent = accent,
+                    unavailableReason = unavailableReason(Effect.UI_ORDER[index]),
                     onClick = { onPick(index) }
                 )
                 cells.add(cell)
@@ -259,6 +266,7 @@ object EffectPickerDialog {
         name: String,
         selected: Boolean,
         accent: Int,
+        unavailableReason: String?,
         onClick: () -> Unit
     ): Cell {
         val density = context.resources.displayMetrics.density
@@ -294,6 +302,18 @@ object EffectPickerDialog {
             selectedDescription = context.getString(R.string.effect_picker_selected, name)
         )
         cell.setSelected(selected, accent, context.getColor(R.color.colorOutlineVariant), density)
+
+        // Dimmed tile: it explains WHY it cannot run before it is picked. Tapping
+        // still gives feedback instead of feeling dead.
+        if (unavailableReason != null) {
+            card.alpha = 0.42f
+            card.contentDescription = "$name. $unavailableReason"
+            card.setOnClickListener {
+                android.widget.Toast.makeText(
+                    context, unavailableReason, android.widget.Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
         return cell
     }
 }

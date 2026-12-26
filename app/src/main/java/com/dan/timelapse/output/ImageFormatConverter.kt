@@ -72,10 +72,11 @@ object ImageFormatConverter {
                 rgb.release()
             }
         } else {
-            // IMREAD_COLOR for an 8-bit target avoids holding a 16-bit copy that the
-            // JPEG branch would immediately downconvert anyway.
-            val flags = if (keepDepth) Imgcodecs.IMREAD_UNCHANGED else Imgcodecs.IMREAD_COLOR
-            val mat = Imgcodecs.imread(source.absolutePath, flags)
+            // Always read the container's native depth. IMREAD_COLOR on a 16-bit
+            // TIFF/PNG relies on OpenCV's implicit 16U -> 8U conversion; the JPEG
+            // writer below has an explicit 1/257 conversion and must see the 16-bit
+            // samples. An 8-bit source is unchanged.
+            val mat = Imgcodecs.imread(source.absolutePath, Imgcodecs.IMREAD_UNCHANGED)
             if (mat.empty()) {
                 mat.release()
                 null

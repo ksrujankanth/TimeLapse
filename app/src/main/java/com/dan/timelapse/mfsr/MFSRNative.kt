@@ -6,7 +6,7 @@ package com.dan.timelapse.mfsr
  */
 object MFSRNative {
     external fun createEngine(scale: Float, anchorAddr: Long): Long
-    external fun setSceneStats(engineAddr: Long, medianMse: Double, p90Mse: Double, sceneSpread: Double, medianBrightness: Double)
+    external fun setSceneStats(engineAddr: Long, sceneSpread: Double)
     external fun processFrame(engineAddr: Long, frameAddr: Long): Boolean
     /** Process a frame and record per-frame telemetry (absolute frame index and pre-scan MSE). */
     external fun processFrameWithTelemetry(engineAddr: Long, frameAddr: Long, frameIndex: Int, preScanMse: Double): Boolean
@@ -37,8 +37,22 @@ object MFSRNative {
     external fun suggestMaxScale(engineAddr: Long): Int
     /** Lower the render scale before accumulation is allocated. */
     external fun setRenderScale(engineAddr: Long, scale: Float)
+    /** Accepted frame -> anchor transforms (1x), 6 floats each (row-major 2x3). */
+    external fun getStoredTransforms(engineAddr: Long): FloatArray
+    /**
+     * Canvas policy from StackCanvasMath: 1x anchor -> output affine, plus the
+     * final HR output grid size. Call after pass 1, before initAccumulation.
+     */
+    external fun setCanvasTransform(
+        engineAddr: Long,
+        affine: FloatArray,
+        outCols: Int,
+        outRows: Int
+    ): Boolean
     /** True 16-bit fusion: frames are expected at CV_16U and the output is CV_16UC3. */
     external fun setHighBitDepth(engineAddr: Long, on: Boolean)
+    /** Adaptive two-scale detail restoration (default on). */
+    external fun setDetailEnabled(engineAddr: Long, on: Boolean)
     /** Number of low-res samples excluded as moving content. */
     external fun getMotionRejectedSamples(engineAddr: Long): Int
     /** Number of telemetry entries recorded (one per processFrame call). */

@@ -38,14 +38,13 @@ Java_com_dan_timelapse_mfsr_MFSRNative_createEngine(
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_dan_timelapse_mfsr_MFSRNative_setSceneStats(
-    JNIEnv* env, jobject, jlong engineAddr, jdouble medianMse, jdouble p90Mse,
-    jdouble sceneSpread, jdouble medianBrightness) {
+    JNIEnv* env, jobject, jlong engineAddr, jdouble sceneSpread) {
 
     if (checkDeadSystem(env)) return;
 
     auto* engine = reinterpret_cast<MFSREngineV2*>(engineAddr);
     if (!engine) return;
-    engine->setSceneStats(medianMse, p90Mse, sceneSpread, medianBrightness);
+    engine->setSceneStats(sceneSpread);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -255,6 +254,16 @@ Java_com_dan_timelapse_mfsr_MFSRNative_setHighBitDepth(
     engine->setHighBitDepth(on == JNI_TRUE);
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_com_dan_timelapse_mfsr_MFSRNative_setDetailEnabled(
+    JNIEnv* env, jobject, jlong engineAddr, jboolean on) {
+
+    if (checkDeadSystem(env)) return;
+    auto* engine = reinterpret_cast<MFSREngineV2*>(engineAddr);
+    if (!engine) return;
+    engine->setDetailEnabled(on == JNI_TRUE);
+}
+
 extern "C" JNIEXPORT jint JNICALL
 Java_com_dan_timelapse_mfsr_MFSRNative_getMotionRejectedSamples(
     JNIEnv* env, jobject, jlong engineAddr) {
@@ -331,4 +340,39 @@ Java_com_dan_timelapse_mfsr_MFSRNative_getTelemetryLine(
         t.motionDiff, t.alignErrPx,
         t.accumulationWeight, t.accepted ? 1 : 0, t.rejectionReason.c_str());
     return env->NewStringUTF(buf);
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_dan_timelapse_mfsr_MFSRNative_getStoredTransforms(
+    JNIEnv* env, jobject, jlong engineAddr) {
+
+    if (checkDeadSystem(env)) return env->NewFloatArray(0);
+    auto* engine = reinterpret_cast<MFSREngineV2*>(engineAddr);
+    if (!engine) return env->NewFloatArray(0);
+    const auto values = engine->storedTransforms();
+    jfloatArray arr = env->NewFloatArray((jsize)values.size());
+    if (arr && !values.empty()) {
+        env->SetFloatArrayRegion(arr, 0, (jsize)values.size(), values.data());
+    }
+    return arr;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_dan_timelapse_mfsr_MFSRNative_setCanvasTransform(
+    JNIEnv* env, jobject, jlong engineAddr, jfloatArray affineArray,
+    jint outCols, jint outRows) {
+
+    if (checkDeadSystem(env)) return JNI_FALSE;
+    auto* engine = reinterpret_cast<MFSREngineV2*>(engineAddr);
+    if (!engine || !affineArray || env->GetArrayLength(affineArray) != 6) return JNI_FALSE;
+    try {
+        jfloat values[6];
+        env->GetFloatArrayRegion(affineArray, 0, 6, values);
+        cv::Mat m(2, 3, CV_32F);
+        for (int i = 0; i < 6; i++) m.at<float>(i / 3, i % 3) = values[i];
+        engine->setCanvasTransform(m, (int)outCols, (int)outRows);
+        return JNI_TRUE;
+    } catch (...) {
+        return JNI_FALSE;
+    }
 }

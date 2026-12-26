@@ -19,9 +19,43 @@ class OutputParams {
         const val KEY_ALIGN_TO_FIRST = "ALIGN-TO-FIRST"
         const val KEY_STABILIZATION_ZOOM = "STABILIZATION-ZOOM"
         const val KEY_STABILIZATION_SMOOTHING = "STABILIZATION-SMOOTHING"
+        const val KEY_STABILIZATION_TARGET = "STABILIZATION-TARGET"
+        const val KEY_STABILIZATION_INVERT_MASK = "STABILIZATION-INVERT-MASK"
+        const val KEY_STABILIZATION_REFERENCE = "STABILIZATION-REFERENCE"
+        const val KEY_STABILIZATION_ROLL = "STABILIZATION-ROLL"
+        const val KEY_STABILIZATION_CANVAS_MODE = "STABILIZATION-CANVAS-MODE"
+        const val KEY_STABILIZATION_CROP_OVERFLOW = "STABILIZATION-CROP-OVERFLOW"
+        /** Still-render cache key: anchor frame chosen in the picker. */
+        const val KEY_PICKER_FRAME = "PICKER-FRAME"
         const val KEY_MASK_HASH = "MASK-HASH"
         const val KEY_EFFECT = "EFFECT"
         const val KEY_EFFECT_SIZE = "EFFECT-SIZE"
+        /** Blend weight for Motion Blur / Lighten Average. */
+        const val KEY_BLEND_BIAS = "BLEND-BIAS"
+        /** Super Resolution output-scale ceiling (1..4, stored x100). */
+        const val KEY_MFSR_MAX_SCALE = "MFSR-MAX-SCALE"
+        /** Star Stack sky-brightness slider (0..100). */
+        const val KEY_STAR_SKY_BRIGHTNESS = "STAR-SKY-BRIGHTNESS"
+        /** Explicit Star Stack run/mosaic selection (version, 0 = automatic). */
+        const val KEY_STAR_RUN = "STAR-RUN"
+        /** Per-effect controls (Clean Stack, Star Stack, Super Resolution, Motion Extract). */
+        const val KEY_CLEAN_GHOST_REJECT = "CLEAN-GHOST-REJECT"
+        const val KEY_CLEAN_MATCH_BRIGHTNESS = "CLEAN-MATCH-BRIGHTNESS"
+        const val KEY_CLEAN_DETAIL = "CLEAN-DETAIL"
+        const val KEY_CLEAN_CHROMA = "CLEAN-CHROMA"
+        const val KEY_STAR_HOT_PIXELS = "STAR-HOT-PIXELS"
+        const val KEY_STAR_SKYGLOW = "STAR-SKYGLOW"
+        const val KEY_STAR_CHROMA = "STAR-CHROMA"
+        const val KEY_MFSR_DETAIL = "MFSR-DETAIL"
+        const val KEY_MOTION_ABSOLUTE = "MOTION-ABSOLUTE"
+        const val KEY_MOTION_GAIN = "MOTION-GAIN"
+        const val KEY_LIGHT_TRAILS_ALIGN = "LIGHT-TRAILS-ALIGN"
+        const val KEY_HDR_ALIGN = "HDR-ALIGN"
+        const val KEY_MOTION_ALIGN = "MOTION-ALIGN"
+        /** Effective still output format (stills only). */
+        const val KEY_IMAGE_FORMAT = "IMAGE-FORMAT"
+        const val KEY_ROTATION_STATE = "ROTATION_STATE"
+        const val KEY_CROP_STATE = "CROP_STATE"
         const val KEY_TRIM_START = "TRIM-START"
         const val KEY_TRIM_END = "TRIM-END"
         const val KEY_WIDTH = "WIDTH"

@@ -18,7 +18,20 @@ class MedianFramesFilter(
 
     override fun consume(index: Int, removedFrame: Mat, frames: List<Mat>) {
         if (frames.isNotEmpty()) {
-            ImageTools.Companion.calculateMedianFrameNative(frames.map { it.nativeObj }.toLongArray(), outputFrame.nativeObj)
+            ImageTools.calculateMedianFrameNative(frames.map { it.nativeObj }.toLongArray(), outputFrame.nativeObj)
+            next(index, outputFrame)
+        }
+    }
+
+    override fun consumeMasked(
+        index: Int,
+        removedFrame: Mat,
+        removedMask: Mat?,
+        frames: List<Mat>,
+        masks: List<Mat?>
+    ) {
+        if (frames.isNotEmpty()) {
+            ImageTools.calculateMedianFrameMasked(frames, masks, outputFrame)
             next(index, outputFrame)
         }
     }

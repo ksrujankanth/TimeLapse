@@ -15,4 +15,19 @@ object CleanNative {
     external fun getAcceptedFrames(engineAddr: Long): Int
     external fun getSigma(engineAddr: Long): Float
     external fun getTukeyScale(engineAddr: Long): Float
+    external fun getAcceptedTransforms(engineAddr: Long): FloatArray
+    external fun setCanvasTransform(
+        engineAddr: Long,
+        affine: FloatArray,
+        outWidth: Int,
+        outHeight: Int
+    ): Boolean
+    /** Clean Stack user controls (defaults preserve the tuned benchmark output). */
+    external fun setOptions(
+        engineAddr: Long,
+        ghostReject: Boolean,
+        matchBrightness: Boolean,
+        detailAmount: Float,
+        chromaDenoise: Boolean
+    )
 }

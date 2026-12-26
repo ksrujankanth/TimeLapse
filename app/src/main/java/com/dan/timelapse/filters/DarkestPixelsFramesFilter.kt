@@ -17,4 +17,15 @@ class DarkestPixelsFramesFilter(val size: Int, nextConsumer: FramesConsumer)
         ImageTools.mergeDarkestPixels(frames, outputFrame)
         next(index, outputFrame)
     }
+
+    override fun consumeMasked(
+        index: Int,
+        removedFrame: Mat,
+        removedMask: Mat?,
+        frames: List<Mat>,
+        masks: List<Mat?>
+    ) {
+        MaskedStackOps.mergeExtremeMasked(frames, masks, takeMax = false, output = outputFrame)
+        next(index, outputFrame)
+    }
 }

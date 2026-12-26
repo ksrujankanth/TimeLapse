@@ -6,6 +6,15 @@ interface FramesConsumer {
     fun start()
     fun stop(canceled: Boolean)
     fun consume(index: Int, frame: Mat)
+
+    /**
+     * Coverage-aware consume for expanded/fixed stabilization canvases. The mask
+     * is CV_8UC1, non-zero where the frame observed that pixel. Consumers that do
+     * not need masks ignore it.
+     */
+    fun consume(index: Int, frame: Mat, mask: Mat?) {
+        consume(index, frame)
+    }
     
     /**
      * Returns the number of input frames needed to produce the next output frame.

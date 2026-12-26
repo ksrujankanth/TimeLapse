@@ -9,9 +9,9 @@ import com.dan.timelapse.Effect
  * become 1 output frame. That applies to every effect: a timelapse of a stack is
  * still a timelapse, and the stack simply sees N times fewer frames.
  *
- * Super Resolution is the single deliberate exception. MFSR needs as many frames
- * as it can get for sub-pixel phase coverage, and it is rendered by
- * MFSRProcessor, never by VideoProcessor, so it always reports 1x.
+ * Super Resolution and Star Stack are the deliberate exceptions. MFSR needs
+ * every frame for sub-pixel phase coverage, and a star stack needs every frame
+ * for signal-to-noise; both are rendered outside VideoProcessor and report 1x.
  *
  * Sampling is a stride relative to the FIRST frame of the trimmed range, never
  * `index % stride`. An absolute modulo silently drops the first frame of a clip
@@ -24,7 +24,7 @@ object InputSpeed {
 
     /** Effective stride for [effect] given the user's requested multiplier. */
     fun strideFor(effect: Effect, requested: Int): Int =
-        if (effect == Effect.SUPER_RESOLUTION) NO_SKIP
+        if (effect.ignoresInputSpeed) NO_SKIP
         else requested.coerceAtLeast(NO_SKIP)
 
     /** Exact number of frames delivered from a [spanFrames] window at this stride. */
@@ -62,5 +62,24 @@ object InputSpeed {
         val delivered = deliveredFrames.coerceAtLeast(0)
         val window = effectiveWindow(framesBlended, delivered)
         return (delivered - window + 1).coerceAtLeast(0)
+    }
+
+    /**
+     * Largest stacking window that still emits at least [minOutputs] frames for
+     * [deliveredFrames] inputs.
+     *
+     * A window equal to the delivered count fills exactly once and collapses to a
+     * single 0-second frame, which the renderer refuses. Capping the intensity
+     * control at `delivered - 1` keeps the top of the slider selectable instead of
+     * offering a value that cannot render. Two output frames at the floor are a
+     * deliberately accepted result: users stack a burst into a near-still image as
+     * often as they make a clip.
+     *
+     * Never returns 0 — callers keep their own slider floor (2).
+     */
+    fun maxWindowKeepingOutputs(deliveredFrames: Int, minOutputs: Int = 2): Int {
+        val delivered = deliveredFrames.coerceAtLeast(1)
+        val outputs = minOutputs.coerceAtLeast(1)
+        return (delivered - outputs + 1).coerceAtLeast(1)
     }
 }

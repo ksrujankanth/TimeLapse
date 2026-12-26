@@ -16,4 +16,15 @@ class AverageFramesFilter(size: Int, nextConsumer: FramesConsumer)
         sum.convertTo(outputFrame, CV_8UC3, 1.0 / frames.size)
         next(index, outputFrame)
     }
+
+    override fun consumeSumMasked(
+        index: Int,
+        sum: Mat,
+        validCount: Mat,
+        frames: List<Mat>,
+        masks: List<Mat?>
+    ) {
+        MaskedStackOps.divideRgbByCount(sum, validCount, outputFrame)
+        next(index, outputFrame)
+    }
 }

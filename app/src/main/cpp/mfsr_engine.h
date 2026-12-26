@@ -65,7 +65,7 @@ public:
     ~MFSREngineV2();
 
     void init(const cv::Mat& anchor, float scale);
-    void setSceneStats(double medianMse, double p90Mse, double sceneSpread, double medianBrightness);
+    void setSceneStats(double sceneSpread);
 
     bool processFrame(const cv::Mat& frame);
     bool processFrameWithIndex(const cv::Mat& frame, int frameIndex, double preScanMse);
@@ -99,6 +99,8 @@ public:
      * with 1/257 of a level of precision, and normalizedConvolution emits CV_16UC3.
      */
     void setHighBitDepth(bool on) { highBitOutput_ = on; }
+    /** Adaptive two-scale detail restoration (default on). */
+    void setDetailEnabled(bool on) { detailEnabled_ = on; }
     /**
      * Number of processFrame* calls the engine has recorded a transform for.
      * Pass 2 replays by call ordinal, so this MUST equal the number of calls Kotlin
@@ -106,6 +108,14 @@ public:
      * JVM exception at JNI entry) and the replay would use the wrong matrix.
      */
     int processedCallCount() const { return (int)transformOfCall_.size(); }
+    /** Accepted frame -> anchor transforms (1x), 6 floats each (row-major 2x3). */
+    std::vector<float> storedTransforms() const;
+    /**
+     * Canvas policy from StackCanvasMath: affine maps 1x anchor coordinates to
+     * 1x output coordinates; outCols x outRows is the final HR grid size.
+     * Call after pass 1 and before initAccumulation.
+     */
+    void setCanvasTransform(const cv::Mat& affine, int outCols, int outRows);
 
 private:
     cv::Mat alignORBCoarse(const cv::Mat& currGray, int* outInlierCount);
@@ -119,14 +129,19 @@ private:
     void splatFrame(const cv::Mat& frame, const cv::Mat& affine, float weight,
                     const float* gain, const float* offset, bool motionReject);
     void normalizedConvolution(cv::Mat& output);
+    void anchorFallback(cv::Mat& output);
     void detailEnhance(cv::Mat& bgr);
     void sharpenBanded(cv::Mat& bgr, float amountA, float amountB);
     void applyCLAHE(cv::Mat& labImage);
 
     float scaleFactor_;
     int hrCols_, hrRows_;
+    /** Canvas policy (1x anchor -> 1x canvas), default identity. */
+    cv::Mat canvasTransform_;
     /** True when the caller supplies 16-bit frames and wants a CV_16UC3 result. */
     bool highBitOutput_ = false;
+    /** Adaptive detail restoration can be disabled from Super Resolution controls. */
+    bool detailEnabled_ = true;
 
     cv::Mat anchorRGB_;
     cv::Mat anchorGray_;
@@ -156,7 +171,6 @@ private:
     cv::Mat accumCount_;  // HR CV_32FC1
 
     float ransacThreshold_;
-    float sigmaClipMultiplier_;
 
     // Motion-aware fusion: samples that disagree with the anchor by more than this
     // (8-bit levels) are treated as moving and excluded. The anchor is always kept

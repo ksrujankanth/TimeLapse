@@ -225,9 +225,26 @@ class EtaJob internal constructor(
         else (sorted[filled / 2 - 1] + sorted[filled / 2]) / 2.0
     }
 
-    /** Time-linear progress from the learned phase plan, 0..100. */
-    fun progressPercent(phase: EtaPhase, fraction: Double): Int {
-        val total = predictedTotalMs.coerceAtLeast(1.0)
+    /**
+     * Time-linear progress from the learned phase plan, 0..100.
+     *
+     * [includeOverhead] is false for the media-loading dialog. A load has no
+     * encoder/writer setup, so the 800 ms OVERHEAD prior would otherwise put a
+     * short probe at roughly 60% before any file was read (and a folder at ~25%).
+     * The ETA text keeps the overhead; only the bar's origin excludes it.
+     */
+    fun progressPercent(
+        phase: EtaPhase,
+        fraction: Double,
+        includeOverhead: Boolean = true
+    ): Int {
+        val overheadMs = model.predictMsPerUnit(
+            EtaPhase.OVERHEAD, spec.signature, spec.signature.ramGb, spec.temperatureC
+        )
+        // Excluding the overhead must remove it from the DENOMINATOR too, not just
+        // from `done`; otherwise the bar tops out at sum/(sum+overhead) (~93%).
+        val total = (predictedTotalMs - if (includeOverhead) 0.0 else overheadMs)
+            .coerceAtLeast(1.0)
         val f = fraction.coerceIn(0.0, 1.0)
         var done = 0.0
         val targetIndex = plans.indexOfFirst { it.phase == phase }
@@ -248,10 +265,9 @@ class EtaJob internal constructor(
         }
         // Setup (writer/encoder construction) is paid before the first frame, so
         // it belongs at the start of the bar, not spread across it.
-        val overhead = model.predictMsPerUnit(
-            EtaPhase.OVERHEAD, spec.signature, spec.signature.ramGb, spec.temperatureC
-        )
-        done += overhead.coerceAtMost((total - done).coerceAtLeast(0.0))
+        if (includeOverhead) {
+            done += overheadMs.coerceAtMost((total - done).coerceAtLeast(0.0))
+        }
         return (100.0 * done / total).toInt().coerceIn(0, 100)
     }
 

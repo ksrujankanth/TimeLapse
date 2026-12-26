@@ -6,6 +6,11 @@ abstract class FramesFilter(private val nextConsumer: FramesConsumer) : FramesCo
     open fun startFilter() {}
     open fun stopFilter() {}
 
+    /** Default: filters that do not stack ignore the coverage mask. */
+    override fun consume(index: Int, frame: Mat, mask: Mat?) {
+        consume(index, frame)
+    }
+
     fun next(index: Int, frame: Mat) {
         nextConsumer.consume(index, frame)
     }

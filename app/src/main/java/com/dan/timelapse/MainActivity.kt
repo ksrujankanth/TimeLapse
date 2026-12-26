@@ -36,6 +36,7 @@ import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewModelScope
 import com.dan.timelapse.databinding.ActivityMainBinding
+import com.dan.timelapse.framesinput.FramesInput
 import com.dan.timelapse.framesinput.ImagesFramesInput
 import com.dan.timelapse.framesinput.VideoFramesInput
 import com.dan.timelapse.output.ImageOutputFormat
@@ -104,10 +105,40 @@ class MainActivity : AppCompatActivity() {
     private var processingJob: kotlinx.coroutines.Job? = null
     private var cancelPressCount = 0
 
+    /** Cached session segmentation for the current Star Stack input. */
+    private var starRunPlan: com.dan.timelapse.deepsky.SessionSegmenter.Plan? = null
+    private var starRunPlanInput: com.dan.timelapse.framesinput.FramesInput? = null
+    private var starRunFrames: List<Int>? = null
+    /** Non-null when the current choice is a multi-run mosaic of overlapping runs. */
+    private var starRunMosaicRuns: List<com.dan.timelapse.deepsky.SessionSegmenter.Run>? = null
+    /**
+     * Cache-key discriminator for an explicit run/mosaic pick. Automatic scans
+     * do not bump it, so the automatic choice cannot invalidate its own cache.
+     */
+    private var starRunSelectionVersion = 0
+
+    private data class StarRunChoice(
+        val frames: List<Int>?,
+        val mosaicRuns: List<com.dan.timelapse.deepsky.SessionSegmenter.Run>?
+    )
+
     // Learned-ETA job for the media loading dialog (folder scan / share intake).
     private var loadingEtaJob: com.dan.timelapse.eta.EtaJob? = null
     private var loadingEtaPhase: EtaPhase? = null
-    private var loadingEtaLastFraction: Double = 0.0
+    /** Fraction of the CURRENT pass (not the overall bar); decides finish vs abandon. */
+    private var loadingEtaPhaseFraction: Double = 0.0
+
+    /**
+     * The load passes this dialog expects, in order (set when it is shown).
+     *
+     * The bar is one continuous percentage across all of them; without the full
+     * list the ETA job only plans the pass that is running, so the bar swept to
+     * 100% for "filtering" and then restarted at 0% for "preparing URIs".
+     */
+    private var loadingEtaPhases: List<EtaPhase> = emptyList()
+
+    /** Highest bar value drawn in this dialog. Guards against any backward step. */
+    private var loadingBarPercent: Int = 0
     private var lastLoadingDialogLog: String? = null
 
     /**
@@ -669,7 +700,23 @@ class MainActivity : AppCompatActivity() {
                 if (intent.getBooleanExtra("tl_debug_video_render", false)) {
                     Log.i("TLDebug", "tl_debug_video_render: keeping effect NONE")
                 } else {
-                    model.setVisualEffect(Effect.SUPER_RESOLUTION.ordinal)
+                    // Generic debug override for any still effect (STAR_STACK, CLEAN_STACK,
+                    // MEDIAN_STACK, ...). Defaults to Super Resolution so the original
+                    // tl_debug_mfsr runbook still works.
+                    val requested = intent.getStringExtra("tl_debug_effect")
+                    val effect = requested?.let { name ->
+                        Effect.entries.firstOrNull { it.name == name }
+                    } ?: Effect.SUPER_RESOLUTION
+                    intent.removeExtra("tl_debug_effect")
+                    model.setVisualEffect(effect.ordinal)
+                    val frames = intent.getIntExtra("tl_debug_frames", 0)
+                    if (frames >= 2) {
+                        model.setFrameBlending(frames)
+                        intent.removeExtra("tl_debug_frames")
+                        Log.i("TLDebug", "tl_debug_effect: $effect, frames=$frames")
+                    } else {
+                        Log.i("TLDebug", "tl_debug_effect: $effect")
+                    }
                 }
                 if (intent.getBooleanExtra("tl_debug_full_trim", false)) {
                     // The Media pane owns a RangeSlider that pushes its own default
@@ -877,7 +924,7 @@ class MainActivity : AppCompatActivity() {
                     val endFrame = (trimRange.second - 1).toInt().coerceIn(0, input.size - 1)
                     val frameIndex = (startFrame + binding.videoSeekBar.progress).coerceIn(startFrame, endFrame)
                     
-                    input.getFrame(frameIndex)?.let { frame ->
+                    input.getPreviewFrame(frameIndex)?.let { frame ->
                         val bmp = getPooledPreviewBitmap(frame.cols(), frame.rows())
                         Utils.matToBitmap(frame, bmp)
                         runOnUiThread {
@@ -893,10 +940,29 @@ class MainActivity : AppCompatActivity() {
         }
 
         model.triggerStudioProcess.observe(this) {
-            val suppressAutoSave = model.consumeAutoSaveSuppression()
             // A batch export passes fixed render parameters. Consume them once, here,
             // before any early return: a normal Studio render must never inherit them.
+            val suppressAutoSave = model.consumeAutoSaveSuppression()
             val renderOverrides = model.consumeRenderOverrides()
+            val guardBase = renderOverrides?.effect ?: model.visualEffect.value ?: Effect.NONE
+            val guardEndless = renderOverrides?.endless ?: (model.isEndless.value == true)
+            val guardEffect = if (guardEndless) guardBase.toEndless() else guardBase
+            val guardInput = model.framesInput.value
+            if (guardInput != null && guardEffect != Effect.NONE &&
+                guardInput.size < guardEffect.minimumFrames
+            ) {
+                showToast(
+                    getString(
+                        R.string.effect_needs_frames,
+                        guardEffect.friendlyName,
+                        guardEffect.minimumFrames
+                    )
+                )
+                return@observe
+            }
+            // Freshness baseline: an edit made while this render runs must leave
+            // the result stale, never "current".
+            model.beginRender()
             // FIX 3: Force media player cleanup on Main thread BEFORE heavy CPU work begins
             lifecycleScope.launch(Dispatchers.Main) {
                 try {
@@ -935,17 +1001,55 @@ class MainActivity : AppCompatActivity() {
                 // Now safe — old MediaCodec is guaranteed released
                 model.resetProcessingState()
                 val currentJobId = ++currentRenderJobId
-                
+                val cachedEffect = renderOverrides?.effect ?: model.visualEffect.value
+
+                // Priority 1: the exact frame the user confirmed in the frame picker.
+                // The ViewModel knows whether that position is an image index, a
+                // source frame index, or milliseconds in a rendered preview.
+                val pickedFrameIndex = model.resolveSelectedSourceFrameIndex()
+
+                // Priority 2: center of the Tray 1 trim range.
+                val totalFrames = input.size
+                val lastIndex = (totalFrames - 1).coerceAtLeast(0)
+                val pickerTrimRange = model.trimRange.value
+                val targetFrameIndex = pickedFrameIndex
+                    ?: if (pickerTrimRange != null) {
+                        ((pickerTrimRange.first + pickerTrimRange.second) / 2).toInt().coerceIn(0, lastIndex)
+                    } else {
+                        (totalFrames / 2).coerceIn(0, lastIndex)
+                    }
+                val cachedIsStill = cachedEffect == Effect.SUPER_RESOLUTION ||
+                    cachedEffect == Effect.CLEAN_STACK ||
+                    cachedEffect == Effect.STAR_STACK
+                val renderEffect = cachedEffect ?: Effect.NONE
+
                 val currentParams = OutputParams().apply {
                     set(OutputParams.KEY_EFFECT, model.visualEffect.value?.ordinal ?: 0)
                     set(OutputParams.KEY_ENDLESS, if (model.isEndless.value == true) 1 else 0)
                     set(OutputParams.KEY_EFFECT_SIZE, model.frameBlending.value ?: 10)
+                    set(OutputParams.KEY_BLEND_BIAS, model.blendBias.value ?: 50)
                     
                     val trimRange = model.trimRange.value ?: Pair(1f, 100f)
                     set(OutputParams.KEY_TRIM_START, trimRange.first.toInt())
                     set(OutputParams.KEY_TRIM_END, trimRange.second.toInt())
-                    set(OutputParams.KEY_SPEED, model.speedMultiplier.value ?: 1)
+                    // The renderer decimates with skipFrames, not the selector copy.
+                    set(OutputParams.KEY_SPEED, model.skipFrames.value ?: 1)
                     set(OutputParams.KEY_ZOOM_TO_FILL, if (model.isZoomToFill.value == true) 1 else 0)
+                    
+                    if (renderEffect == Effect.SUPER_RESOLUTION) {
+                        set(
+                            OutputParams.KEY_MFSR_MAX_SCALE,
+                            ((model.mfsrMaxScale.value ?: 4f) * 100f).toInt()
+                        )
+                    }
+                    if (renderEffect == Effect.STAR_STACK) {
+                        set(
+                            OutputParams.KEY_STAR_SKY_BRIGHTNESS,
+                            model.starSkyBrightness.value
+                                ?: com.dan.timelapse.deepsky.StarStackMath.DEFAULT_SKY_SLIDER
+                        )
+                        set(OutputParams.KEY_STAR_RUN, starRunSelectionVersion)
+                    }
                     
                     set(OutputParams.KEY_WIDTH, width)
                     set(OutputParams.KEY_HEIGHT, height)
@@ -953,21 +1057,59 @@ class MainActivity : AppCompatActivity() {
                     set(OutputParams.KEY_FILE_QUALITY, model.fileQuality.value ?: 90)
                     set(OutputParams.KEY_PRESERVE_AUDIO, if (model.preserveAudio.value == true) 1 else 0)
                     set(OutputParams.KEY_H265, if (model.encodingH265.value == true) 1 else 0)
+                    set(OutputParams.KEY_CLEAN_GHOST_REJECT, if (model.cleanGhostReject.value != false) 1 else 0)
+                    set(OutputParams.KEY_CLEAN_MATCH_BRIGHTNESS, if (model.cleanMatchBrightness.value != false) 1 else 0)
+                    set(OutputParams.KEY_CLEAN_DETAIL, model.cleanDetail.value ?: 50)
+                    set(OutputParams.KEY_CLEAN_CHROMA, if (model.cleanChromaDenoise.value != false) 1 else 0)
+                    set(OutputParams.KEY_STAR_HOT_PIXELS, if (model.starRepairHotPixels.value != false) 1 else 0)
+                    set(OutputParams.KEY_STAR_SKYGLOW, if (model.starRemoveSkyglow.value != false) 1 else 0)
+                    set(OutputParams.KEY_STAR_CHROMA, if (model.starDenoiseChroma.value != false) 1 else 0)
+                    set(OutputParams.KEY_MFSR_DETAIL, if (model.mfsrDetailEnhance.value != false) 1 else 0)
+                    set(OutputParams.KEY_MOTION_ABSOLUTE, if (model.motionExtractAbsolute.value == true) 1 else 0)
+                    set(OutputParams.KEY_MOTION_GAIN, model.motionExtractGain.value ?: 1)
+                    set(
+                        OutputParams.KEY_LIGHT_TRAILS_ALIGN,
+                        (model.lightTrailsAlign.value
+                            ?: com.dan.timelapse.stabilization.LightTrailsAlignTarget.OFF).ordinal
+                    )
+                    set(OutputParams.KEY_HDR_ALIGN, if (model.hdrAlignBracket.value != false) 1 else 0)
+                    set(OutputParams.KEY_MOTION_ALIGN, if (model.motionExtractAlign.value != false) 1 else 0)
                     
-                    set(OutputParams.KEY_STABILIZATION, if (model.isStabilized.value == true) 1 else 0)
+                    val stabilizationActive = model.isStabilized.value == true &&
+                        !renderEffect.hasBuiltInAlignment
+                    set(OutputParams.KEY_STABILIZATION, if (stabilizationActive) 1 else 0)
                     set(OutputParams.KEY_ALIGN_TO_FIRST, if (model.alignToFirstFrame.value == true) 1 else 0)
-                    set(OutputParams.KEY_STABILIZATION_ZOOM, ((model.stabilizationZoom.value ?: 1.05f) * 100).toInt())
-                    set(OutputParams.KEY_STABILIZATION_SMOOTHING, model.stabilizationSmoothing.value ?: 60)
+                    set(OutputParams.KEY_STABILIZATION_ZOOM, ((model.stabilizationZoom.value ?: 1.10f) * 100).toInt())
+                    set(OutputParams.KEY_STABILIZATION_SMOOTHING, model.stabilizationSmoothingMs.value ?: 500)
+                    set(OutputParams.KEY_STABILIZATION_TARGET,
+                        (model.stabilizationTarget.value ?: com.dan.timelapse.stabilization.StabilizationTrackTarget.AUTO).ordinal)
+                    set(OutputParams.KEY_STABILIZATION_INVERT_MASK, if (model.stabilizationInvertMask.value == true) 1 else 0)
+                    set(OutputParams.KEY_STABILIZATION_REFERENCE,
+                        (model.stabilizationReference.value ?: com.dan.timelapse.stabilization.StabilizationReferenceFrame.FIRST).ordinal)
+                    set(OutputParams.KEY_STABILIZATION_ROLL, if (model.stabilizationRoll.value != false) 1 else 0)
+                    set(OutputParams.KEY_STABILIZATION_CANVAS_MODE,
+                        (model.stabilizationCanvasMode.value ?: com.dan.timelapse.stabilization.StabilizationCanvasMode.CROP_TO_FILL).ordinal)
+                    set(OutputParams.KEY_STABILIZATION_CROP_OVERFLOW,
+                        (model.stabilizationCropOverflow.value ?: com.dan.timelapse.stabilization.StabilizationCropOverflow.EXPAND_CANVAS).ordinal)
                     
-                    set("ROTATION_STATE", model.rotation.value ?: 0)
-                    set("CROP_STATE", model.cropRatio.value?.ordinal ?: 0)
+                    val transform = model.transformState.value ?: MainViewModel.TransformState()
+                    set(OutputParams.KEY_ROTATION_STATE, transform.rotation)
+                    set(
+                        OutputParams.KEY_CROP_STATE,
+                        if (transform.hasAspectRatio()) {
+                            transform.aspectNumerator * 1000 + transform.aspectDenominator
+                        } else 0
+                    )
                     
-                    val maskHash = if (model.isStabilized.value == true) {
-                        model.firstFrameMask.value?.let { mask ->
-                            if (!mask.empty()) mask.hashCode() else 0
-                        } ?: 0
-                    } else 0
+                    val maskHash = if (stabilizationActive) model.firstFrameMaskHash() else 0
                     set(OutputParams.KEY_MASK_HASH, maskHash)
+                    // The still cache must not hand back a frame rendered from a
+                    // different picker selection or encoded to a different format.
+                    // Video renders ignore both, so the keys are absent for them.
+                    if (cachedIsStill) {
+                        set(OutputParams.KEY_PICKER_FRAME, targetFrameIndex)
+                        set(OutputParams.KEY_IMAGE_FORMAT, model.resolvedImageOutputFormat().ordinal)
+                    }
                 }
                 // Pin only the fields the caller supplied (batch video export:
                 // NONE + full range + 1x + no endless). Everything else —
@@ -980,6 +1122,22 @@ class MainActivity : AppCompatActivity() {
                 if (hasExistingFile && lastParams != null) {
                     val compareResult = currentParams.compareWith(lastParams)
                     if (compareResult == OutputParams.COMPARE_NOT_CHANGED) {
+                        if (cachedIsStill) {
+                            // Still renderers cache an image (TIFF/PNG/DNG/JPEG), not a
+                            // video. Feeding it to setProcessedVideo made MediaPlayer
+                            // try to play a 75 MB TIFF and fail repeatedly.
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Image already rendered with current settings",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            model.lastGeneratedFilePath?.let { path ->
+                                model.setProcessedVideo(null)
+                                model.setProcessedImageUri(Uri.fromFile(File(path)))
+                                model.setProcessedImageSourceFrame(targetFrameIndex)
+                            }
+                            return@launch
+                        }
                         if (model.lastGeneratedFrameCount == 0) {
                             model.lastGeneratedFilePath?.let { path ->
                                 val retriever = android.media.MediaMetadataRetriever()
@@ -1054,7 +1212,8 @@ class MainActivity : AppCompatActivity() {
                 // Clean Stack is the other still-producing effect: it fuses a window of
                 // photos into ONE image, so it takes the still path (MP4 would be a lie).
                 val isCleanStack = currentEffect == Effect.CLEAN_STACK
-                val isStillRender = isMFSR || isCleanStack
+                val isStarStack = currentEffect == Effect.STAR_STACK
+                val isStillRender = isMFSR || isCleanStack || isStarStack
                 // Diagnostic: log the render path decision for first-run troubleshooting
                 android.util.Log.d("RenderGuard", "Render trigger: currentEffect=$currentEffect, isMFSR=$isMFSR, isCleanStack=$isCleanStack")
                 // The still format is chosen by the user (AUTO = DNG for camera RAW,
@@ -1104,57 +1263,116 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 
-                // Priority 1: the exact frame the user confirmed in the frame picker.
-                // The ViewModel knows whether that position is an image index, a
-                // source frame index, or milliseconds in a rendered preview.
-                val pickedFrameIndex = model.resolveSelectedSourceFrameIndex()
-
-                // Priority 2: center of the Tray 1 trim range.
-                val totalFrames = input.size
-                val lastIndex = (totalFrames - 1).coerceAtLeast(0)
-                val trimRange = model.trimRange.value
-                val targetFrameIndex = pickedFrameIndex
-                    ?: if (trimRange != null) {
-                        ((trimRange.first + trimRange.second) / 2).toInt().coerceIn(0, lastIndex)
-                    } else {
-                        (totalFrames / 2).coerceIn(0, lastIndex)
-                    }
-
-                if (isCleanStack) {
-                    // Photos only: the engine fuses stills, so a video source has no
-                    // meaningful output. Refuse instead of producing a mislabeled video.
-                    if (input is VideoFramesInput) {
-                        withContext(Dispatchers.Main) {
-                            dismissGenerateDialog()
-                            model.isProcessing.postValue(false)
-                            showToast("\"Clean Stack\" works on photos, not video.")
-                        }
-                    } else {
-                        val cleanProcessor = com.dan.timelapse.clean.CleanStackProcessor(
-                            framesInput = input,
-                            anchorIndex = targetFrameIndex,
-                            maxFrames = model.frameBlending.value ?: 16
-                        )
-                        cleanProcessor.cancelCheck = { model.isProcessingCancelled.value == true }
-                        // The Transform tab (rotation + centre crop) applies to the fused result.
-                        cleanProcessor.outputTransform = model.transformState.value
-                        cleanProcessor.onProgress = { current, progressTotal, status ->
-                            model.updateProcessingProgress(current, progressTotal)
-                            if (status.isNotEmpty()) model.updateProcessingStatusText(status)
-                            // No learned ETA for this effect yet: percent only, no fake time.
-                            model.updateEstimatedTimeRemaining(-1L)
-                        }
-
+                if (isCleanStack || isStarStack) {
+                    // Both engines fuse a window of frames into ONE still image.
+                    // Video frames go through the same FramesInput window as photos.
+                    val effectLabel = if (isCleanStack) "Clean Stack" else "Star Stack"
+                    run {
+                        var stackSuccess = false
+                        var stackWritten: File? = null
+                        var stackFailure: String? = null
                         val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
-                        val wakeLock = pm.newWakeLock(
-                            android.os.PowerManager.PARTIAL_WAKE_LOCK,
-                            "TimeLapse::CleanStackRender"
-                        )
-                        wakeLock.acquire(30 * 60 * 1000L)
-                        val cleanSuccess = try {
-                            cleanProcessor.process(outputFile, model.resolvedImageOutputFormat())
-                        } finally {
-                            if (wakeLock.isHeld) wakeLock.release()
+                        if (isCleanStack) {
+                            val cleanProcessor = com.dan.timelapse.clean.CleanStackProcessor(
+                                framesInput = input,
+                                anchorIndex = targetFrameIndex,
+                                maxFrames = model.frameBlending.value ?: 16
+                            )
+                            cleanProcessor.cancelCheck = { model.isProcessingCancelled.value == true }
+                            // Transform-tab canvas policy (unified for built-in alignment).
+                            cleanProcessor.canvasMode = model.stabilizationCanvasMode.value
+                                ?: com.dan.timelapse.stabilization.StabilizationCanvasMode.CROP_TO_FILL
+                            cleanProcessor.cropOverflow = model.stabilizationCropOverflow.value
+                                ?: com.dan.timelapse.stabilization.StabilizationCropOverflow.EXPAND_CANVAS
+                            cleanProcessor.maxCropZoom = (model.stabilizationZoom.value
+                                ?: com.dan.timelapse.stabilization.DEFAULT_CROP_ZOOM).toDouble()
+                            cleanProcessor.ghostReject = model.cleanGhostReject.value != false
+                            cleanProcessor.matchBrightness = model.cleanMatchBrightness.value != false
+                            cleanProcessor.detailAmount = ((model.cleanDetail.value ?: 50) / 100f)
+                            cleanProcessor.chromaDenoise = model.cleanChromaDenoise.value != false
+                            // The Transform tab (rotation + centre crop) applies to the fused result.
+                            cleanProcessor.outputTransform = model.transformState.value
+                            cleanProcessor.onProgress = { current, progressTotal, status ->
+                                model.updateProcessingProgress(current, progressTotal)
+                                if (status.isNotEmpty()) model.updateProcessingStatusText(status)
+                                // No learned ETA for this effect yet: percent only, no fake time.
+                                model.updateEstimatedTimeRemaining(-1L)
+                            }
+                            val wakeLock = pm.newWakeLock(
+                                android.os.PowerManager.PARTIAL_WAKE_LOCK,
+                                "TimeLapse::CleanStackRender"
+                            )
+                            wakeLock.acquire(30 * 60 * 1000L)
+                            try {
+                                stackSuccess = cleanProcessor.process(
+                                    outputFile, model.resolvedImageOutputFormat()
+                                )
+                                stackWritten = cleanProcessor.writtenOutputFile
+                                stackFailure = cleanProcessor.failureMessage
+                            } finally {
+                                if (wakeLock.isHeld) wakeLock.release()
+                            }
+                        } else {
+                            // Session folders: default to a mosaic of overlapping runs
+                            // (or the longest run when they do not overlap). Small
+                            // bursts keep the existing window/anchor behaviour.
+                            val runChoice = if (input.sessionUris() != null &&
+                                input.size > (model.frameBlending.value ?: 16)
+                            ) {
+                                resolveStarRun(input) { done, total, status ->
+                                    model.updateProcessingProgress(done, total)
+                                    if (status.isNotEmpty()) {
+                                        model.updateProcessingStatusText(status)
+                                    }
+                                }
+                            } else null
+                            val starProcessor = com.dan.timelapse.deepsky.StarStackProcessor(
+                                framesInput = input,
+                                anchorIndex = targetFrameIndex,
+                                maxFrames = model.frameBlending.value ?: 16
+                            )
+                            starProcessor.selectedFrameIndices = runChoice?.frames
+                            starProcessor.cancelCheck = { model.isProcessingCancelled.value == true }
+                            starProcessor.canvasMode = model.stabilizationCanvasMode.value
+                                ?: com.dan.timelapse.stabilization.StabilizationCanvasMode.CROP_TO_FILL
+                            starProcessor.cropOverflow = model.stabilizationCropOverflow.value
+                                ?: com.dan.timelapse.stabilization.StabilizationCropOverflow.EXPAND_CANVAS
+                            starProcessor.maxCropZoom = (model.stabilizationZoom.value
+                                ?: com.dan.timelapse.stabilization.DEFAULT_CROP_ZOOM).toDouble()
+                            starProcessor.repairHotPixels = model.starRepairHotPixels.value != false
+                            starProcessor.removeSkyglow = model.starRemoveSkyglow.value != false
+                            starProcessor.denoiseChroma = model.starDenoiseChroma.value != false
+                            starProcessor.outputTransform = model.transformState.value
+                            starProcessor.skyTarget =
+                                com.dan.timelapse.deepsky.StarStackMath.skyTargetForSlider(
+                                    model.starSkyBrightness.value
+                                        ?: com.dan.timelapse.deepsky.StarStackMath.DEFAULT_SKY_SLIDER
+                                )
+                            starProcessor.onProgress = { current, progressTotal, status ->
+                                model.updateProcessingProgress(current, progressTotal)
+                                if (status.isNotEmpty()) model.updateProcessingStatusText(status)
+                                model.updateEstimatedTimeRemaining(-1L)
+                            }
+                            val wakeLock = pm.newWakeLock(
+                                android.os.PowerManager.PARTIAL_WAKE_LOCK,
+                                "TimeLapse::StarStackRender"
+                            )
+                            wakeLock.acquire(30 * 60 * 1000L)
+                            try {
+                                val format = model.resolvedImageOutputFormat()
+                                val mosaicRuns = runChoice?.mosaicRuns
+                                stackSuccess = if (mosaicRuns != null) {
+                                    starProcessor.processMosaic(
+                                        mosaicRuns.map { it.frames }, outputFile, format
+                                    )
+                                } else {
+                                    starProcessor.process(outputFile, format)
+                                }
+                                stackWritten = starProcessor.writtenOutputFile
+                                stackFailure = starProcessor.failureMessage
+                            } finally {
+                                if (wakeLock.isHeld) wakeLock.release()
+                            }
                         }
 
                         withContext(Dispatchers.Main) {
@@ -1166,11 +1384,11 @@ class MainActivity : AppCompatActivity() {
                                 model.setSaveReady(false)
                             }
 
-                            if (cleanSuccess) {
+                            if (stackSuccess) {
                                 // Trust the file the writer produced, never the requested path.
-                                val writtenFile = cleanProcessor.writtenOutputFile ?: outputFile
+                                val writtenFile = stackWritten ?: outputFile
                                 if (!writtenFile.exists()) {
-                                    Log.e("TimeLapse", "Clean Stack reported success but ${writtenFile.name} is missing")
+                                    Log.e("TimeLapse", "$effectLabel reported success but ${writtenFile.name} is missing")
                                 }
                                 try {
                                     val toneGen = android.media.ToneGenerator(
@@ -1180,6 +1398,7 @@ class MainActivity : AppCompatActivity() {
                                     toneGen.release()
                                 } catch (e: Exception) {}
                                 model.setProcessedImageUri(Uri.fromFile(writtenFile))
+                                model.setProcessedImageSourceFrame(targetFrameIndex)
                                 model.setProcessedVideo(null)
                                 model.setLastProcessedParams(paramsToSave)
                                 if (!suppressAutoSave && model.autoSaveAfterRender.value == true) {
@@ -1188,10 +1407,10 @@ class MainActivity : AppCompatActivity() {
                                         model.getFormattedExportName(writtenFile.extension)
                                     )
                                 } else {
-                                    showToast("Clean Stack image ready — tap Save to keep it")
+                                    showToast("$effectLabel image ready — tap Save to keep it")
                                 }
                             } else if (model.isProcessingCancelled.value != true) {
-                                showToast(cleanProcessor.failureMessage ?: "Processing Failed")
+                                showToast(stackFailure ?: "Processing Failed")
                             }
                         }
                     }
@@ -1203,8 +1422,11 @@ class MainActivity : AppCompatActivity() {
                     // 4x from 10 photos leaves most HR cells unsampled (measured 92% coverage,
                     // 0.66 samples/px) — 2x is the honest maximum there. Long videos can reach 3x/4x.
                     val contributingFrames = minOf(input.size, 120)
+                    // The user's Resolution choice is a CEILING; chooseScale still clamps
+                    // it by free RAM, the contributing frame count and the 64 MP cap.
+                    val requestedScale = model.mfsrMaxScale.value ?: 4f
                     val adaptiveScale = com.dan.timelapse.mfsr.MFSRProcessor.chooseScale(
-                        this@MainActivity, input.width, input.height, contributingFrames, 4.0f
+                        this@MainActivity, input.width, input.height, contributingFrames, requestedScale
                     )
                     Log.i("MFSR", "Scale decision: ${adaptiveScale}x for ${input.width}x${input.height}, " +
                             "$contributingFrames contributing frames")
@@ -1237,6 +1459,13 @@ class MainActivity : AppCompatActivity() {
                     // lifecycleScope, but process() keeps rendering. The processor polls
                     // the ViewModel's flag directly through cancelCheck.
                     mfsrProcessor.cancelCheck = { model.isProcessingCancelled.value == true }
+                    mfsrProcessor.canvasMode = model.stabilizationCanvasMode.value
+                        ?: com.dan.timelapse.stabilization.StabilizationCanvasMode.CROP_TO_FILL
+                    mfsrProcessor.cropOverflow = model.stabilizationCropOverflow.value
+                        ?: com.dan.timelapse.stabilization.StabilizationCropOverflow.EXPAND_CANVAS
+                    mfsrProcessor.maxCropZoom = (model.stabilizationZoom.value
+                        ?: com.dan.timelapse.stabilization.DEFAULT_CROP_ZOOM).toDouble()
+                    mfsrProcessor.detailEnhanceEnabled = model.mfsrDetailEnhance.value != false
                     // The Transform tab (rotation + crop) applies to the fused result.
                     mfsrProcessor.outputTransform = model.transformState.value
                     
@@ -1375,6 +1604,7 @@ class MainActivity : AppCompatActivity() {
                             } catch (e: Exception) {}
                             
                             model.setProcessedImageUri(Uri.fromFile(writtenFile))
+                            model.setProcessedImageSourceFrame(targetFrameIndex)
                             // The previous video render belongs to another effect; it must
                             // not be reused by the frame picker or the Save/Share buttons.
                             model.setProcessedVideo(null)
@@ -1557,7 +1787,11 @@ class MainActivity : AppCompatActivity() {
 
         model.triggerFullResRender.observe(this) { trigger ->
             if (trigger != null) {
+                // Another render entry point: same freshness baseline.
+                model.beginRender()
                 model.clearTriggerFullResRender()
+                // A Cancel from an earlier render must not abort this one on frame 0.
+                model.clearProcessingCancelled()
                 
                 val input = model.framesInput.value
                 if (input == null) {
@@ -1573,7 +1807,6 @@ class MainActivity : AppCompatActivity() {
                 val dialogView = layoutInflater.inflate(R.layout.dialog_generate, null)
                 val fullResTitle = dialogView.findViewById<android.widget.TextView>(R.id.dialogTitle)
                 fullResTitle?.text = getString(R.string.rendering_full_res)
-                dialogView.findViewById<android.view.View>(R.id.btnCancel)?.visibility = android.view.View.GONE
                 
                 val progressText = dialogView.findViewById<android.widget.TextView>(R.id.progressText)
                 progressText?.text = getString(R.string.processing)
@@ -1583,6 +1816,23 @@ class MainActivity : AppCompatActivity() {
                 progressBar?.isIndeterminate = false
                 progressBar?.max = 100
                 progressBar?.progress = 0
+
+                // A still can take minutes (Super Resolution / a long stack) and the
+                // old dialog had no way out. Cancel is cooperative: every still path
+                // polls model.isProcessingCancelled between frames, so the button
+                // stops at the next frame boundary and nothing partial is published.
+                val cancelButton = dialogView.findViewById<
+                    com.google.android.material.button.MaterialButton>(R.id.btnCancel)
+                cancelButton.text = getString(R.string.cancel)
+                cancelButton.isEnabled = true
+                cancelButton.setOnClickListener {
+                    if (model.isProcessingCancelled.value == true) return@setOnClickListener
+                    model.cancelProcessing()
+                    cancelButton.isEnabled = false
+                    cancelButton.text = getString(R.string.cancelling)
+                    fullResTitle?.text = getString(R.string.cancelling)
+                    progressText?.text = getString(R.string.cancelling)
+                }
                 
                 val fullResDialog = com.google.android.material.dialog.MaterialAlertDialogBuilder(this@MainActivity)
                     .setView(dialogView)
@@ -1592,6 +1842,7 @@ class MainActivity : AppCompatActivity() {
                 
                 // 2. Attach Live Progress Observer
                 val progressObserver = androidx.lifecycle.Observer<Int> { progress ->
+                    if (model.isProcessingCancelled.value == true) return@Observer
                     progressBar?.progress = progress
                     progressText?.text = getString(R.string.processing_percent, progress)
                 }
@@ -1626,7 +1877,7 @@ class MainActivity : AppCompatActivity() {
                             ramGB >= 8.0 -> 4.0f
                             ramGB >= 6.0 -> 3.0f
                             else -> 2.0f
-                        }
+                        }.coerceAtMost(model.mfsrMaxScale.value ?: 4f)
                         
                         // Pass trim bounds (0-based frame indices from ViewModel)
                         val trimStartIdx = (model.trimStart.value ?: 0).coerceAtLeast(0)
@@ -1634,32 +1885,30 @@ class MainActivity : AppCompatActivity() {
 
                         val currentEffect = model.visualEffect.value ?: com.dan.timelapse.Effect.NONE
                         
-                        if (currentEffect == com.dan.timelapse.Effect.CLEAN_STACK) {
-                            // PATH A2: Clean Stack still fusion (photos only). The
-                            // anchor is the picked frame; the engine fuses a window
-                            // around it into one 1x image.
-                            if (input is VideoFramesInput) {
-                                stillFailureMessage = "Clean Stack works on photos, not video."
-                            } else {
-                                val cleanProcessor = com.dan.timelapse.clean.CleanStackProcessor(
-                                    framesInput = input,
-                                    anchorIndex = targetFrameIndex,
-                                    maxFrames = model.frameBlending.value ?: 16
-                                )
-                                cleanProcessor.cancelCheck = { model.isProcessingCancelled.value == true }
-                                // The Transform tab (rotation + crop) applies to the fused result.
-                                cleanProcessor.outputTransform = model.transformState.value
-                                cleanProcessor.onProgress = { current, progressTotal, status ->
-                                    runOnUiThread {
-                                        val percent = if (progressTotal > 0) {
-                                            current * 100 / progressTotal
-                                        } else 0
-                                        progressBar?.progress = percent
-                                        progressText?.text = status
-                                        model.updateRenderProgress(percent)
+                        if (currentEffect == com.dan.timelapse.Effect.CLEAN_STACK ||
+                            currentEffect == com.dan.timelapse.Effect.STAR_STACK) {
+                            // PATH A2: still fusion. The anchor is the picked frame; the
+                            // engine fuses a window around it into one image. Clean Stack
+                            // merges at 1x; Star Stack also removes skyglow and stretches
+                            // the result. Video frames are read through the same window.
+                            val isStar = currentEffect == com.dan.timelapse.Effect.STAR_STACK
+                            val label = if (isStar) "Star Stack" else "Clean Stack"
+                            if (input.size < currentEffect.minimumFrames) {
+                                stillFailureMessage =
+                                    "$label needs at least ${currentEffect.minimumFrames} frames."
+                            } else run {
+                                val onStackProgress =
+                                    { current: Int, progressTotal: Int, status: String ->
+                                        runOnUiThread {
+                                            if (model.isProcessingCancelled.value == true) return@runOnUiThread
+                                            val percent = if (progressTotal > 0) {
+                                                current * 100 / progressTotal
+                                            } else 0
+                                            progressBar?.progress = percent
+                                            progressText?.text = status
+                                            model.updateRenderProgress(percent)
+                                        }
                                     }
-                                }
-
                                 val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
                                 val wakeLock = pm.newWakeLock(
                                     android.os.PowerManager.PARTIAL_WAKE_LOCK,
@@ -1667,11 +1916,84 @@ class MainActivity : AppCompatActivity() {
                                 )
                                 wakeLock.acquire(30 * 60 * 1000L)
                                 try {
-                                    success = cleanProcessor.process(
-                                        tempImageFile, model.resolvedImageOutputFormat()
-                                    )
-                                    cleanProcessor.writtenOutputFile?.let { outputImageFile = it }
-                                    if (!success) stillFailureMessage = cleanProcessor.failureMessage
+                                    if (isStar) {
+                                        val runChoice = if (input.sessionUris() != null &&
+                                            input.size > (model.frameBlending.value ?: 16)
+                                        ) {
+                                            resolveStarRun(input) { done, total, status ->
+                                                runOnUiThread {
+                                                    val percent = if (total > 0) {
+                                                        done * 100 / total
+                                                    } else 0
+                                                    progressBar?.progress = percent
+                                                    progressText?.text = status
+                                                    model.updateRenderProgress(percent)
+                                                }
+                                            }
+                                        } else null
+                                        val starProcessor =
+                                            com.dan.timelapse.deepsky.StarStackProcessor(
+                                                framesInput = input,
+                                                anchorIndex = targetFrameIndex,
+                                                maxFrames = model.frameBlending.value ?: 16
+                                            )
+                                        starProcessor.selectedFrameIndices = runChoice?.frames
+                                        starProcessor.cancelCheck =
+                                            { model.isProcessingCancelled.value == true }
+                                        starProcessor.canvasMode = model.stabilizationCanvasMode.value
+                                            ?: com.dan.timelapse.stabilization.StabilizationCanvasMode.CROP_TO_FILL
+                                        starProcessor.cropOverflow = model.stabilizationCropOverflow.value
+                                            ?: com.dan.timelapse.stabilization.StabilizationCropOverflow.EXPAND_CANVAS
+                                        starProcessor.maxCropZoom = (model.stabilizationZoom.value
+                                            ?: com.dan.timelapse.stabilization.DEFAULT_CROP_ZOOM).toDouble()
+                                        starProcessor.repairHotPixels = model.starRepairHotPixels.value != false
+                                        starProcessor.removeSkyglow = model.starRemoveSkyglow.value != false
+                                        starProcessor.denoiseChroma = model.starDenoiseChroma.value != false
+                                        starProcessor.outputTransform = model.transformState.value
+                                        starProcessor.skyTarget =
+                                            com.dan.timelapse.deepsky.StarStackMath.skyTargetForSlider(
+                                                model.starSkyBrightness.value
+                                                    ?: com.dan.timelapse.deepsky.StarStackMath.DEFAULT_SKY_SLIDER
+                                            )
+                                        starProcessor.onProgress = onStackProgress
+                                        val format = model.resolvedImageOutputFormat()
+                                        val mosaicRuns = runChoice?.mosaicRuns
+                                        success = if (mosaicRuns != null) {
+                                            starProcessor.processMosaic(
+                                                mosaicRuns.map { it.frames }, tempImageFile, format
+                                            )
+                                        } else {
+                                            starProcessor.process(tempImageFile, format)
+                                        }
+                                        starProcessor.writtenOutputFile?.let { outputImageFile = it }
+                                        if (!success) stillFailureMessage = starProcessor.failureMessage
+                                    } else {
+                                        val cleanProcessor =
+                                            com.dan.timelapse.clean.CleanStackProcessor(
+                                                framesInput = input,
+                                                anchorIndex = targetFrameIndex,
+                                                maxFrames = model.frameBlending.value ?: 16
+                                            )
+                                        cleanProcessor.cancelCheck =
+                                            { model.isProcessingCancelled.value == true }
+                                        cleanProcessor.canvasMode = model.stabilizationCanvasMode.value
+                                            ?: com.dan.timelapse.stabilization.StabilizationCanvasMode.CROP_TO_FILL
+                                        cleanProcessor.cropOverflow = model.stabilizationCropOverflow.value
+                                            ?: com.dan.timelapse.stabilization.StabilizationCropOverflow.EXPAND_CANVAS
+                                        cleanProcessor.maxCropZoom = (model.stabilizationZoom.value
+                                            ?: com.dan.timelapse.stabilization.DEFAULT_CROP_ZOOM).toDouble()
+                                        cleanProcessor.ghostReject = model.cleanGhostReject.value != false
+                                        cleanProcessor.matchBrightness = model.cleanMatchBrightness.value != false
+                                        cleanProcessor.detailAmount = ((model.cleanDetail.value ?: 50) / 100f)
+                                        cleanProcessor.chromaDenoise = model.cleanChromaDenoise.value != false
+                                        cleanProcessor.outputTransform = model.transformState.value
+                                        cleanProcessor.onProgress = onStackProgress
+                                        success = cleanProcessor.process(
+                                            tempImageFile, model.resolvedImageOutputFormat()
+                                        )
+                                        cleanProcessor.writtenOutputFile?.let { outputImageFile = it }
+                                        if (!success) stillFailureMessage = cleanProcessor.failureMessage
+                                    }
                                 } finally {
                                     if (wakeLock.isHeld) wakeLock.release()
                                 }
@@ -1698,6 +2020,13 @@ class MainActivity : AppCompatActivity() {
                                 )
                             }
                             mfsrProcessor.cancelCheck = { model.isProcessingCancelled.value == true }
+                            mfsrProcessor.canvasMode = model.stabilizationCanvasMode.value
+                                ?: com.dan.timelapse.stabilization.StabilizationCanvasMode.CROP_TO_FILL
+                            mfsrProcessor.cropOverflow = model.stabilizationCropOverflow.value
+                                ?: com.dan.timelapse.stabilization.StabilizationCropOverflow.EXPAND_CANVAS
+                            mfsrProcessor.maxCropZoom = (model.stabilizationZoom.value
+                                ?: com.dan.timelapse.stabilization.DEFAULT_CROP_ZOOM).toDouble()
+                            mfsrProcessor.detailEnhanceEnabled = model.mfsrDetailEnhance.value != false
                             // The Transform tab (rotation + crop) applies to the fused result.
                             mfsrProcessor.outputTransform = model.transformState.value
 
@@ -1742,6 +2071,7 @@ class MainActivity : AppCompatActivity() {
                             mfsrProcessor.onProgress = { current, total, status ->
                                 val remaining = stillEtaJob?.remainingMs() ?: -1L
                                 runOnUiThread {
+                                    if (model.isProcessingCancelled.value == true) return@runOnUiThread
                                     val percent = if (total > 0) (current * 100 / total) else 0
                                     progressBar?.progress = percent
                                     progressText?.text = com.dan.timelapse.eta.EtaDialogText
@@ -1807,6 +2137,7 @@ class MainActivity : AppCompatActivity() {
                                 }
                                 val remaining = stillEtaJob?.remainingMs() ?: -1L
                                 runOnUiThread {
+                                    if (model.isProcessingCancelled.value == true) return@runOnUiThread
                                     progressBar?.progress = percent
                                     progressText?.text = com.dan.timelapse.eta.EtaDialogText
                                         .statusWithEta("Processing... $percent%", remaining)
@@ -1821,6 +2152,7 @@ class MainActivity : AppCompatActivity() {
                                     targetFrameIndex, tempImageFile,
                                     model.resolvedImageOutputFormat()
                                 )
+                                if (!success) stillFailureMessage = processor.failureMessage
                             } finally {
                                 if (wakeLock.isHeld) wakeLock.release()
                             }
@@ -1837,17 +2169,25 @@ class MainActivity : AppCompatActivity() {
                             showToast("Error processing high-res image.")
                         }
                     } finally {
+                        // Snapshot the flag before clearing it: every still path polls
+                        // model.isProcessingCancelled. A cancelled render reports
+                        // success=false and must not train the ETA model.
+                        val wasCancelled = model.isProcessingCancelled.value == true
                         val job = fullResEtaJob
                         if (job != null) {
                             if (success) job.finish(true) else job.abandon()
-                            Log.i("EtaEngine", "still done: success=$success ${job.summaryLine()}")
+                            Log.i("EtaEngine", "still done: success=$success cancelled=$wasCancelled ${job.summaryLine()}")
                         }
                         withContext(Dispatchers.Main) {
                             model.renderProgress.removeObserver(progressObserver)
                             fullResDialog.dismiss()
                             
+                            // success is only ever true for a fully written still: every
+                            // path returns false when it was cancelled, so a late tap on
+                            // Cancel can never discard an image that already exists.
                             if (success && outputImageFile.exists()) {
                                 model.setProcessedImageUri(Uri.fromFile(outputImageFile))
+                                model.setProcessedImageSourceFrame(targetFrameIndex)
                                 
                                 if (model.pendingFullResAction == "SAVE") {
                                     // This branch IS the Save button. It must save regardless of
@@ -1871,10 +2211,16 @@ class MainActivity : AppCompatActivity() {
                                 } else {
                                     showToast("Full Res Render Complete")
                                 }
+                            } else if (wasCancelled) {
+                                // Cancelling leaves the app exactly where it was: the
+                                // rendered video and the picked frame stay accessible, so
+                                // the user can play the clip or Save/Share a frame.
+                                showToast("Render cancelled. Your video and frames are unchanged.")
                             } else if (!success) {
                                 showToast(stillFailureMessage ?: "Render cancelled or failed.")
                             }
                             model.pendingFullResAction = null
+                            model.clearProcessingCancelled()
                         }
                     }
                 }
@@ -1887,6 +2233,18 @@ class MainActivity : AppCompatActivity() {
             if (!isProcessing) {
                 binding.renderProgressCircle.isIndeterminate = true
                 binding.renderProgressText.text = getString(R.string.render_progress_idle)
+            }
+        }
+
+        // A new source invalidates the cached Star Stack run + its button label.
+        model.framesInput.observe(this) { input ->
+            if (starRunPlanInput !== input) {
+                starRunPlan = null
+                starRunPlanInput = null
+                starRunFrames = null
+                starRunMosaicRuns = null
+                starRunSelectionVersion = 0
+                model.starRunLabel.value = null
             }
         }
         
@@ -2110,7 +2468,8 @@ class MainActivity : AppCompatActivity() {
         model.estimatedTimeRemaining.observe(this) { timeEstimate ->
             generateDialog?.let { dialog ->
                 val dialogTitle = dialog.findViewById<TextView>(R.id.dialogTitle)
-                val isStabilizing = model.isStabilized.value == true
+                val isStabilizing = model.isStabilized.value == true &&
+                    !(model.visualEffect.value ?: Effect.NONE).hasBuiltInAlignment
                 val prefix = if (isStabilizing) "Stabilizing & Rendering" else "Rendering"
                 // The string is built by a unit-tested helper: the title is the only
                 // place the estimate reaches the user.
@@ -2125,6 +2484,163 @@ class MainActivity : AppCompatActivity() {
         // The whole-media surface (empty state included) is handled by
         // binding.videoContainer.onTap -> onVideoSurfaceTapped(). Click listeners here would be
         // dead code because ZoomableFrameLayout intercepts every touch.
+    }
+
+    /**
+     * Scan the current image sequence, then let the user pick a continuous run.
+     * The default on Apply is the longest run; this picker is the explicit
+     * override. Reuses the generate dialog for scan progress and Cancel.
+     */
+    fun onStarStackRunsClicked() {
+        val input = model.framesInput.value
+        if (input == null) {
+            showToast("Load frames first.")
+            return
+        }
+        if (input is VideoFramesInput) {
+            showToast("Run scanning is for photo folders; video stacks a window around the picked frame.")
+            return
+        }
+        if (model.isProcessing.value == true) {
+            showToast("A render is already running.")
+            return
+        }
+        // Reopening the picker must not rescan the whole session. The auto path
+        // already caches the plan; the button used to rescan on every open, which
+        // is minutes on a 500-frame folder just to switch runs.
+        val cached = starRunPlan
+        if (starRunPlanInput === input && cached != null && cached.runs.isNotEmpty()) {
+            showStarRunPicker(cached)
+            return
+        }
+        model.isProcessing.value = true
+        showGenerateDialog()
+        model.updateProcessingStatusText(getString(R.string.star_runs_scanning))
+        lifecycleScope.launch(Dispatchers.IO) {
+            val plan = try {
+                com.dan.timelapse.deepsky.SessionScanner(input).scan(
+                    { done, total, status ->
+                        runOnUiThread {
+                            model.updateProcessingProgress(done, total)
+                            model.updateProcessingStatusText(status)
+                        }
+                    },
+                    { model.isProcessingCancelled.value == true }
+                )
+            } catch (e: Exception) {
+                Log.w("StarStack", "session scan failed", e)
+                null
+            }
+            withContext(Dispatchers.Main) {
+                dismissGenerateDialog()
+                model.isProcessing.postValue(false)
+                if (plan == null || plan.runs.isEmpty()) {
+                    showToast(getString(R.string.star_runs_none))
+                    return@withContext
+                }
+                starRunPlan = plan
+                starRunPlanInput = input
+                showStarRunPicker(plan)
+            }
+        }
+    }
+
+    private fun showStarRunPicker(plan: com.dan.timelapse.deepsky.SessionSegmenter.Plan) {
+        val runs = plan.runs.sortedByDescending { it.integrationMs }
+        val longestGroup = runs.firstOrNull()?.groupId
+        val mosaicCandidates = runs.filter { it.groupId == longestGroup }
+        val labels = ArrayList<String>(runs.size + 1)
+        runs.forEachIndexed { index, run ->
+            labels.add(
+                "Run ${index + 1}: ${run.frameCount} frames " +
+                    "(${formatIntegration(run.integrationMs)})"
+            )
+        }
+        if (mosaicCandidates.size >= 2) {
+            labels.add("Mosaic: overlapping runs (${mosaicCandidates.size} runs)")
+        }
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.star_runs_title)
+            .setItems(labels.toTypedArray()) { _, which ->
+                if (which == runs.size) {
+                    starRunMosaicRuns = mosaicCandidates
+                    starRunFrames = null
+                    starRunPlanInput = model.framesInput.value
+                    model.starRunLabel.value = "Mosaic: ${mosaicCandidates.size} runs"
+                } else {
+                    val run = runs[which]
+                    starRunMosaicRuns = null
+                    starRunFrames = run.frames
+                    starRunPlanInput = model.framesInput.value
+                    model.starRunLabel.value =
+                        "Run ${which + 1}: ${run.frameCount} frames"
+                }
+                // The explicit selection is part of the render key; mark any
+                // existing render stale and make Apply bypass a stale cache hit.
+                starRunSelectionVersion++
+                model.invalidateRender()
+                showToast("Star Stack: ${labels[which]}")
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    /**
+     * Session scan for the automatic path. Cached per input so Apply and the
+     * full-res Save share one scan. Null means "fall back to the window".
+     *
+     * When a metadata group has multiple runs, the automatic choice is a mosaic;
+     * the processor merges the overlapping cluster and falls back to the largest
+     * run if they do not overlap.
+     */
+    private suspend fun resolveStarRun(
+        input: FramesInput,
+        progress: ((Int, Int, String) -> Unit)? = null
+    ): StarRunChoice? {
+        if (starRunPlanInput === input) {
+            val mosaic = starRunMosaicRuns
+            return if (mosaic != null) StarRunChoice(null, mosaic)
+            else StarRunChoice(starRunFrames, null)
+        }
+        val plan = com.dan.timelapse.deepsky.SessionScanner(input).scan(
+            { done, total, status -> progress?.invoke(done, total, status) },
+            { model.isProcessingCancelled.value == true }
+        ) ?: return null
+        starRunPlan = plan
+        starRunPlanInput = input
+        val longest = plan.longest
+        if (longest != null) {
+            val groupRuns = plan.runs.filter { it.groupId == longest.groupId }
+            if (groupRuns.size >= 2) {
+                starRunMosaicRuns = groupRuns
+                starRunFrames = null
+                model.starRunLabel.postValue("Auto: ${groupRuns.size} runs")
+            } else {
+                starRunMosaicRuns = null
+                starRunFrames = longest.frames
+                model.starRunLabel.postValue("Run: ${longest.frameCount} frames")
+            }
+            Log.i(
+                "StarStack",
+                "auto run ${longest.frameCount} frames, " +
+                    "${longest.integrationMs} ms, ${longest.rotationDeg} deg, " +
+                    "dropped=${plan.dropped.size}, groups=${plan.groups}, " +
+                    "groupRuns=${groupRuns.size}, mosaic=${starRunMosaicRuns != null}"
+            )
+        } else {
+            starRunMosaicRuns = null
+            starRunFrames = null
+        }
+        val mosaic = starRunMosaicRuns
+        return if (mosaic != null) StarRunChoice(null, mosaic)
+        else StarRunChoice(starRunFrames, null)
+    }
+
+    private fun formatIntegration(ms: Long): String {
+        val totalSeconds = (ms / 1000L).coerceAtLeast(0L)
+        val minutes = totalSeconds / 60L
+        val seconds = totalSeconds % 60L
+        return if (minutes > 0) "${minutes}m ${seconds}s" else "${seconds}s"
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -2521,7 +3037,7 @@ class MainActivity : AppCompatActivity() {
         displayImageJob = lifecycleScope.launch(Dispatchers.IO) {
             var frame: org.opencv.core.Mat? = null
             try {
-                frame = input.getFrame(frameIndex)
+                frame = input.getPreviewFrame(frameIndex)
                 if (frame != null && !frame.empty()) {
                     val bmp = getPooledPreviewBitmap(frame.cols(), frame.rows())
                     Utils.matToBitmap(frame, bmp)
@@ -2883,23 +3399,71 @@ class MainActivity : AppCompatActivity() {
     private fun onImagesSelected(uris: List<Uri>) {
         uris.forEach { persistUriPermission(it) }
 
-        showLoadingDialog("Loading ${uris.size} images...")
+        // The reports arrive from Dispatchers.IO; every one of them must touch the
+        // dialog on the main thread.
+        val report: (Int, Int, String) -> Unit = { current, total, status ->
+            runOnUiThread { updateLoadingDialog(current, total, status) }
+        }
+
+        showLoadingDialog(
+            "Loading ${uris.size} images...",
+            // Resolve metadata (INDEX), order by capture date (FILTER), then probe
+            // and verify the sequence (PROBE, one continuous counter). Planning all
+            // of them up front is what keeps the bar a single 0..100 sweep.
+            phases = EtaSpecs.IMAGE_SELECTION_LOAD_PHASES
+        )
 
         loadingJob = lifecycleScope.launch {
             try {
+                var skipped = 0
                 val input = withContext(Dispatchers.IO) {
-                    // Multi-select arrives in picker order; the render and any frame
-                    // export must follow capture order, like a folder does.
-                    val ordered = com.dan.timelapse.utils.CaptureOrder
-                        .sortByCaptureDate(this@MainActivity, uris)
-                    ImagesFramesInput(
-                        ordered.map { UriFile.fromSingleUri(this@MainActivity, it)!! },
-                        model,
-                        onProgress = { current, total, status ->
-                            // Probing a big batch is the slowest part of opening
-                            // images; without this the dialog sat on "Please wait..."
-                            runOnUiThread { updateLoadingDialog(current, total, status) }
+                    // Resolve every pick to its metadata ONCE. CaptureOrder used to
+                    // run its own DISPLAY_NAME query per file and this then mapped
+                    // every URI through fromSingleUri (a second content query);
+                    // building the UriFile first lets the sort reuse the name it
+                    // already has. A pick that cannot be read is skipped and
+                    // reported — the old `map { ...!! }` threw the whole batch away.
+                    val files = ArrayList<UriFile>(uris.size)
+                    val stride = maxOf(1, uris.size / 100)
+                    uris.forEachIndexed { index, uri ->
+                        if (!isActive) throw CancellationException("Image load cancelled")
+                        if (index % stride == 0) {
+                            report(index, uris.size, "Preparing images (${index + 1}/${uris.size})...")
+                        }
+                        try {
+                            val file = UriFile.fromSingleUri(this@MainActivity, uri)
+                            if (file != null) files.add(file) else skipped++
+                        } catch (e: FileNotFoundException) {
+                            skipped++
+                        } catch (e: IOException) {
+                            skipped++
+                        }
+                    }
+                    if (files.isEmpty()) {
+                        throw IOException("None of the ${uris.size} selected images could be read")
+                    }
+                    report(files.size, files.size, "Preparing images...")
+
+                    // Multi-select arrives in picker order; the render and any
+                    // frame export must follow capture order, like a folder does.
+                    // Throttle the posts: the EXIF read itself is per file.
+                    val sortStride = maxOf(1, files.size / 100)
+                    val ordered = com.dan.timelapse.utils.CaptureOrder.sortByCaptureDate(
+                        files,
+                        onProgress = { done, total ->
+                            if (done % sortStride == 0 || done == total - 1) {
+                                report(
+                                    done, total,
+                                    "Sorting by capture date (${done + 1}/$total)..."
+                                )
+                            }
                         },
+                        cancelCheck = { !isActive }
+                    )
+                    ImagesFramesInput(
+                        ordered,
+                        model,
+                        onProgress = report,
                         cancelCheck = { !isActive }
                     )
                 }
@@ -2913,6 +3477,11 @@ class MainActivity : AppCompatActivity() {
                 binding.videoSeekBar.max = input.size - 1
                 setScrubberVisible(true)
                 startPreviewLoop(10)
+                if (skipped > 0) {
+                    showToast(
+                        "Loaded ${input.size} of ${uris.size} images ($skipped couldn't be read)"
+                    )
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -3046,7 +3615,10 @@ class MainActivity : AppCompatActivity() {
      */
     private fun loadSharedImages(uris: List<Uri>) {
         val label = if (uris.size == 1) "image" else "images"
-        showLoadingDialog("Loading ${uris.size} shared $label...")
+        showLoadingDialog(
+            "Loading ${uris.size} shared $label...",
+            phases = EtaSpecs.SHARED_IMAGE_LOAD_PHASES
+        )
         loadingJob = lifecycleScope.launch {
             try {
                 var skipped = 0
@@ -3073,7 +3645,17 @@ class MainActivity : AppCompatActivity() {
                     if (files.isEmpty()) {
                         throw java.io.IOException("None of the ${uris.size} shared items could be read")
                     }
-                    Pair(ImagesFramesInput(files, model, cancelCheck = { !isActive }), dir)
+                    Pair(
+                        ImagesFramesInput(
+                            files,
+                            model,
+                            onProgress = { current, total, status ->
+                                runOnUiThread { updateLoadingDialog(current, total, status) }
+                            },
+                            cancelCheck = { !isActive }
+                        ),
+                        dir
+                    )
                 }
                 val input = loaded.first
                 val shareDir = loaded.second
@@ -3153,7 +3735,14 @@ class MainActivity : AppCompatActivity() {
         persistUriPermission(uri)
         model.setLastSourceType(MainViewModel.SourceType.FOLDER)
         
-        showLoadingDialog("Scanning folder...")
+        showLoadingDialog(
+            "Scanning folder...",
+            // Filter/list (the UriFile is built in the same pass), then the header
+            // probe with its baseline verify. Planned up front so the bar is
+            // continuous. There is deliberately no separate "Preparing URIs" pass:
+            // it used to re-query each file's name and mime for no new information.
+            phases = EtaSpecs.FOLDER_LOAD_PHASES
+        )
         
         loadingJob = lifecycleScope.launch {
             try {
@@ -3197,12 +3786,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
     
-    private fun showLoadingDialog(title: String) {
+    private fun showLoadingDialog(title: String, phases: List<EtaPhase> = emptyList()) {
         // A previous job that never got dismissed must not leak into this one.
         loadingEtaJob?.abandon()
         loadingEtaJob = null
         loadingEtaPhase = null
-        loadingEtaLastFraction = 0.0
+        loadingEtaPhaseFraction = 0.0
+        loadingEtaPhases = phases
+        loadingBarPercent = 0
+        lastLoadingDialogLog = null
 
         val dialogView = layoutInflater.inflate(R.layout.dialog_generate, null)
         dialogView.findViewById<TextView>(R.id.dialogTitle).text = title
@@ -3220,15 +3812,31 @@ class MainActivity : AppCompatActivity() {
         }
         
         loadingDialog?.show()
+        // Until the first pass announces a real item count there is nothing to
+        // measure; a determinate bar frozen at 0% reads as "stuck". Every path
+        // that knows its passes switches this off on its first update.
+        dialogView.findViewById<com.google.android.material.progressindicator.LinearProgressIndicator>(
+            R.id.progressBar
+        )?.isIndeterminate = true
     }
     
     private fun updateLoadingDialog(current: Int, total: Int, status: String) {
+        // A report posted just before the dialog was dismissed must not create an
+        // ETA job that nothing will ever close, nor land in the NEXT load's dialog.
+        if (loadingDialog == null) return
         // Several distinct passes report into the same dialog (list/filter a
         // folder, copy shared files, probe image resolutions). They have very
         // different per-item costs, so the phase is chosen from the status rather
         // than assumed. The mapping is unit-tested.
         val phase = EtaDialogText.loadingPhaseFor(status)
+        // An undeclared pass is appended at the end of the plan and would paint the
+        // bar at ~100%. This cannot happen on the live paths, but a future wiring
+        // mistake must be visible in logcat instead of silent.
+        if (loadingEtaPhases.isNotEmpty() && phase !in loadingEtaPhases) {
+            Log.w("EtaEngine", "load phase $phase not declared in $loadingEtaPhases")
+        }
 
+        var barPercent: Int? = null
         if (total > 0) {
             var job = loadingEtaJob
             if (job == null) {
@@ -3239,7 +3847,10 @@ class MainActivity : AppCompatActivity() {
                             signature = EtaApp.loadSignature(this, total),
                             items = total,
                             temperatureC = EtaApp.batteryTemperatureC(this),
-                            phase = phase
+                            phase = phase,
+                            // Planning every pass up front keeps the bar one
+                            // continuous 0..100 instead of one sweep per pass.
+                            phases = loadingEtaPhases
                         )
                     )
                 } catch (e: Exception) {
@@ -3253,24 +3864,41 @@ class MainActivity : AppCompatActivity() {
                 loadingEtaPhase = phase
             }
             job?.progress(current.toDouble())
-            loadingEtaLastFraction = if (total > 0) current.toDouble() / total else 0.0
+            val fraction = if (total > 0) current.toDouble() / total else 0.0
+            loadingEtaPhaseFraction = fraction
+            // Overall, time-weighted progress across the planned passes. The load
+            // dialog has no encoder setup, so exclude the render OVERHEAD prior that
+            // would otherwise start the bar at ~25-60% before any file was read.
+            barPercent = job?.progressPercent(phase, fraction, includeOverhead = false)
+                ?: (current * 100 / total)
         }
 
         loadingDialog?.let { dialog ->
             val dialogText = com.dan.timelapse.eta.EtaDialogText.statusWithEta(
                 status, loadingEtaJob?.remainingMs() ?: -1L
             )
-            dialog.findViewById<TextView>(R.id.progressText)?.text = dialogText
+            val textView = dialog.findViewById<TextView>(R.id.progressText)
+            if (textView?.text?.toString() != dialogText) {
+                textView?.text = dialogText
+            }
             // Same rationale as the generate dialog's title log: the only way to
             // verify from a device that the estimate reached the user.
             if (dialogText != lastLoadingDialogLog) {
                 lastLoadingDialogLog = dialogText
                 Log.d("EtaEngine", "loading dialog: $dialogText")
             }
-            if (total > 0) {
+            if (barPercent != null) {
+                // Never step backwards: a later pass can change the estimated
+                // denominator, and a bar that retreats is what the user reported.
+                val monotonic = maxOf(loadingBarPercent, barPercent).coerceIn(0, 100)
                 val progressBar = dialog.findViewById<com.google.android.material.progressindicator.LinearProgressIndicator>(R.id.progressBar)
-                progressBar?.isIndeterminate = false
-                progressBar?.progress = (current * 100 / total)
+                if (progressBar?.isIndeterminate == true) {
+                    progressBar.isIndeterminate = false
+                }
+                if (progressBar != null && progressBar.progress != monotonic) {
+                    progressBar.progress = monotonic
+                }
+                loadingBarPercent = monotonic
             }
         }
     }
@@ -3279,11 +3907,11 @@ class MainActivity : AppCompatActivity() {
         loadingEtaJob?.let { job ->
             // A load cancelled halfway must not teach a rate for the items it
             // never reached: duration / full unit count would look slow forever.
-            if (loadingEtaLastFraction >= 0.8) {
+            if (loadingEtaPhaseFraction >= 0.8) {
                 // Cancelled at 80-99%: shrink the denominator to the work that
                 // actually ran before finishing, otherwise the unvisited tail is
                 // charged to the elapsed time (~15% slow bias).
-                job.shrinkCurrentPhaseTo(loadingEtaLastFraction)
+                job.shrinkCurrentPhaseTo(loadingEtaPhaseFraction)
                 job.finish(true)
                 Log.i("EtaEngine", "load done: ${job.summaryLine()}")
             } else {
@@ -3292,7 +3920,9 @@ class MainActivity : AppCompatActivity() {
         }
         loadingEtaJob = null
         loadingEtaPhase = null
-        loadingEtaLastFraction = 0.0
+        loadingEtaPhaseFraction = 0.0
+        loadingEtaPhases = emptyList()
+        loadingBarPercent = 0
         loadingDialog?.dismiss()
         loadingDialog = null
     }
@@ -3507,7 +4137,7 @@ class MainActivity : AppCompatActivity() {
 
                     for (i in startFrame..endFrame) {
                         if (!isActive || model.processedImageUri.value != null) break
-                        val frame = input.getFrame(i) ?: continue
+                        val frame = input.getPreviewFrame(i) ?: continue
                         try {
                             val bmp = getPooledPreviewBitmap(frame.cols(), frame.rows())
                             Utils.matToBitmap(frame, bmp)
@@ -3636,9 +4266,11 @@ class MainActivity : AppCompatActivity() {
 
             val savedIndex = model.selectedFramePositionMs.value?.toInt()
             val savedPosition = savedIndex?.toFloat() ?: maxValue
-            binding.fullScreenFrameSlider.value = savedPosition.coerceIn(0f, maxValue)
-            updateFramePreview(savedPosition.toInt())
-            updateFrameInfoText(savedPosition.toLong())
+            val clampedPosition = savedPosition.coerceIn(0f, maxValue)
+            binding.fullScreenFrameSlider.value = clampedPosition
+            model.setSelectedFrameFromPicker(clampedPosition.toLong())
+            updateFramePreview(clampedPosition.toInt())
+            updateFrameInfoText(clampedPosition.toLong())
         }
 
         if (input is com.dan.timelapse.framesinput.VideoFramesInput) {
@@ -3690,6 +4322,10 @@ class MainActivity : AppCompatActivity() {
             duration.toFloat()
         }
         binding.fullScreenFrameSlider.value = startPosition.coerceIn(0f, duration.toFloat())
+        // Opening the picker means the slider position IS the current selection;
+        // commit it now instead of waiting for a drag, so a default last-frame
+        // pick can never fall back to the player's live position on export.
+        model.setSelectedFrameFromPicker(startPosition.coerceIn(0f, duration.toFloat()).toLong())
         binding.videoView.seekTo(startPosition.toInt())
         updateFrameInfoText(startPosition.toLong())
     }
@@ -3711,7 +4347,9 @@ class MainActivity : AppCompatActivity() {
             val totalDuration = try { binding.videoView.duration.toLong() } catch(e: Exception) { 1L }.coerceAtLeast(1)
             val fps = model.outputFps.value ?: 30
             val totalVideoFrames = ((totalDuration * fps) / 1000).toInt().coerceAtLeast(1)
-            val currentFrame = (((positionMs * fps) / 1000).toInt() + 1).coerceIn(1, totalVideoFrames)
+            val currentFrame = (
+                com.dan.timelapse.utils.RenderedTimeline.renderedFrameAtMs(positionMs, fps) + 1
+            ).coerceIn(1, totalVideoFrames)
             val totalSeconds = positionMs / 1000
             val minutes = totalSeconds / 60
             val secs = totalSeconds % 60
@@ -3765,7 +4403,7 @@ class MainActivity : AppCompatActivity() {
         }
         if (input is com.dan.timelapse.framesinput.ImagesFramesInput) {
             try {
-                val frame = input.getFrame(frameIndex)
+                val frame = input.getPreviewFrame(frameIndex)
                 if (frame != null) {
                     val bmp = getPooledPreviewBitmap(frame.cols(), frame.rows())
                     Utils.matToBitmap(frame, bmp)
@@ -3790,23 +4428,85 @@ class MainActivity : AppCompatActivity() {
     fun getCurrentPreviewBitmap(): Bitmap? {
         return (binding.mainVideoView as? TouchImageView)?.getBitmap()
     }
+
+    /**
+     * Exact source frame for the current selection, decoded for Save/Share when
+     * no rendered artifact exists.
+     *
+     * The old fallback used whatever bitmap happened to be on the canvas, which is
+     * null for a video (MediaPlayer draws it) and unrelated to the picker when the
+     * preview loop had moved on. This decodes the selected image/frame instead.
+     * Uses [com.dan.timelapse.framesinput.FramesInput.getPreviewFrame] so a 21 MP
+     * photo does not allocate a sensor-sized bitmap on the UI thread.
+     */
+    fun getSelectedSourceFrameBitmap(): Bitmap? {
+        val input = model.framesInput.value ?: return null
+        val lastIndex = (input.size - 1).coerceAtLeast(0)
+        val index = model.resolveSelectedSourceFrameIndex()
+            ?: if (input is ImagesFramesInput) {
+                binding.videoSeekBar.progress.coerceIn(0, lastIndex)
+            } else {
+                return null
+            }
+        val mat = try {
+            input.getPreviewFrame(index.coerceIn(0, lastIndex))
+        } catch (e: Exception) {
+            Log.e("TimeLapse", "Could not decode selected frame $index", e)
+            null
+        } ?: return null
+        return try {
+            val bmp = Bitmap.createBitmap(mat.cols(), mat.rows(), Bitmap.Config.ARGB_8888)
+            Utils.matToBitmap(mat, bmp)
+            bmp
+        } catch (e: Exception) {
+            Log.e("TimeLapse", "Could not convert selected frame $index", e)
+            null
+        } finally {
+            mat.release()
+        }
+    }
     
     fun getRenderedVideoFrame(): Bitmap? {
+        // Only the CURRENT rendered video may be sampled. After an MFSR still the
+        // video URI is cleared while lastGeneratedFilePath still points at an older
+        // render; sampling that file with the source->render mapping saved a frame
+        // from the wrong clip. Fall back to the canvas instead.
+        if (model.processedVideoUri.value == null) return null
         val videoPath = model.lastGeneratedFilePath ?: return null
         if (!videoPath.endsWith(".mp4", ignoreCase = true)) return null
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(videoPath)
             val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong() ?: 0
+            // An image sequence has no MediaPlayer position; the scrubber holds the
+            // source frame currently drawn on the canvas. Without a picked frame the
+            // old code fell back to the MIDDLE of the video, so "save what is on
+            // screen" saved an unrelated frame.
+            val sequenceFrame = (model.framesInput.value as? ImagesFramesInput)
+                ?.let { binding.videoSeekBar.progress }
+            // Decode inside the requested frame's interval (25% in), not on its start
+            // boundary: integer-ms truncation at 25/30/60 fps makes a boundary seek
+            // land on the previous or next frame.
+            fun usForRenderedFrame(frameOrdinal: Long): Long = com.dan.timelapse.utils.RenderedTimeline
+                .renderedFrameSampleUs(frameOrdinal.toInt(), model.outputFps.value ?: model.previewFps.value ?: 30)
+            val maxUs = (durationMs.coerceAtLeast(1L) * 1000L) - 1000L
             val positionUs = when {
                 model.selectedFramePositionMs.value != null -> {
                     val sourceIndex = model.selectedFramePositionMs.value!!.toInt()
-                    val renderedMs = model.renderedPositionMsForSourceFrame(sourceIndex)
-                    val safeMs = renderedMs.coerceAtMost((durationMs - 100).coerceAtLeast(0))
-                    safeMs * 1000
+                    val ordinal = model.renderedFrameForSourceFrame(sourceIndex)
+                    usForRenderedFrame(ordinal).coerceIn(0L, maxUs.coerceAtLeast(0L))
                 }
-                binding.videoView.isPlaying -> binding.videoView.currentPosition.toLong() * 1000
-                else -> (durationMs * 1000) / 2
+                sequenceFrame != null && sequenceFrame >= 0 -> {
+                    val ordinal = model.renderedFrameForSourceFrame(sequenceFrame)
+                    usForRenderedFrame(ordinal).coerceIn(0L, maxUs.coerceAtLeast(0L))
+                }
+                else -> {
+                    // The paused position is what the user is looking at; only an
+                    // un-prepared/zero player falls back to the middle.
+                    val positionMs = try { binding.videoView.currentPosition.toLong() } catch (e: Exception) { 0L }
+                    val targetMs = if (positionMs > 0L) positionMs else durationMs / 2
+                    (targetMs * 1000L).coerceIn(0L, maxUs.coerceAtLeast(0L))
+                }
             }
             // OPTION_CLOSEST decodes the exact requested frame. OPTION_CLOSEST_SYNC
             // snaps to the nearest keyframe, which can be up to ~1s away in these
@@ -4075,7 +4775,7 @@ class MainActivity : AppCompatActivity() {
         withContext(Dispatchers.Main) {
             try {
                 activeMediaPlayer = null
-                model.setFramesInput(inputObj)
+                model.setFramesInput(inputObj, keepEffectState = true)
                 model.noteRestoreSuccess(this@MainActivity)
                 binding.videoView.isVisible = true
                 binding.mainVideoView.isVisible = false
@@ -4185,7 +4885,7 @@ class MainActivity : AppCompatActivity() {
 
         withContext(Dispatchers.Main) {
             activeMediaPlayer = null
-            model.setFramesInput(inputObj)
+            model.setFramesInput(inputObj, keepEffectState = true)
             model.noteRestoreSuccess(this@MainActivity)
             binding.videoView.isVisible = false
             binding.mainVideoView.isVisible = true
@@ -4223,7 +4923,10 @@ class MainActivity : AppCompatActivity() {
                     ?: throw FileNotFoundException("Folder URI not found: $uri")
                 
                 withContext(Dispatchers.Main) {
-                    showLoadingDialog("Restoring folder...")
+                    showLoadingDialog(
+                        "Restoring folder...",
+                        phases = EtaSpecs.FOLDER_LOAD_PHASES
+                    )
                 }
                 val inputObj = ImagesFramesInput.fromFolder(
                     folderUriFile,
@@ -4244,7 +4947,7 @@ class MainActivity : AppCompatActivity() {
                 // impossible (the restore always "failed").
                 withContext(Dispatchers.Main) {
                     activeMediaPlayer = null
-                    model.setFramesInput(inputObj)
+                    model.setFramesInput(inputObj, keepEffectState = true)
                     model.noteRestoreSuccess(this@MainActivity)
                     binding.videoView.isVisible = false
                     binding.mainVideoView.isVisible = true
@@ -4355,7 +5058,8 @@ class MainActivity : AppCompatActivity() {
             .setView(dialogView)
             .setCancelable(false)
             .create()
-        val isStabilizing = model.isStabilized.value == true
+        val isStabilizing = model.isStabilized.value == true &&
+            !(model.visualEffect.value ?: Effect.NONE).hasBuiltInAlignment
         val dialogTitle = dialogView.findViewById<TextView>(R.id.dialogTitle)
         dialogTitle?.text = getString(
             if (isStabilizing) R.string.rendering_stabilizing else R.string.rendering

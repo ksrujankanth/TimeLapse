@@ -79,11 +79,23 @@ object RawDecoder {
      *
      * [keepDepth] == true returns CV_16UC3; false returns CV_8UC3. [halfSize]
      * halves the linear dimensions in the decoder (analysis previews only).
+     *
+     * [fixedExposure] disables LibRaw's per-frame auto-bright. The 16-bit Light
+     * Trails still stack uses it so every frame is developed on the same scale;
+     * otherwise a darker frame is brightened more than a hazy one and wins the
+     * `Core.max` with its sky noise. White balance is still as-shot, so lock WB
+     * in the camera app for a sequence.
      */
-    fun decode(path: String, keepDepth: Boolean, halfSize: Boolean = false): Mat? {
+    fun decode(
+        path: String,
+        keepDepth: Boolean,
+        halfSize: Boolean = false,
+        fixedExposure: Boolean = false,
+        linear: Boolean = false
+    ): Mat? {
         val mat = Mat()
         val error = try {
-            nativeDecode(path, mat.nativeObj, keepDepth, halfSize)
+            nativeDecode(path, mat.nativeObj, keepDepth, halfSize, fixedExposure, linear)
         } catch (e: Throwable) {
             Log.w(TAG, "decode failed for $path", e)
             mat.release()
@@ -95,6 +107,37 @@ object RawDecoder {
             return null
         }
         return mat
+    }
+
+    /**
+     * Camera-space colour information for the deep-sky stack.
+     *
+     * [wb] holds the as-shot white-balance gains (R, G, B) and [matrix] the
+     * row-major camera -> linear sRGB 3x3 matrix. The star stack decodes camera
+     * RAW in camera RGB with unit gains, averages N frames, and applies these
+     * ONCE to the result. Applying them per frame (LibRaw's default) multiplies
+     * single-frame noise by ~2-3x and is why warm pixels became colour speckle.
+     */
+    class CameraColor(val wb: FloatArray, val matrix: FloatArray)
+
+    /**
+     * Read [CameraColor] from a RAW header. Header-only: no unpack, no demosaic,
+     * so this is cheap and can run on the render thread. Returns null for a file
+     * LibRaw cannot identify or one without usable WB/matrix values.
+     */
+    fun colorInfo(path: String): CameraColor? {
+        val values = try {
+            nativeColorInfo(path)
+        } catch (e: Throwable) {
+            Log.w(TAG, "colorInfo failed for $path", e)
+            null
+        } ?: return null
+        if (values.size < 13) return null
+        val wb = floatArrayOf(values[0], values[1], values[2])
+        if (wb.any { !it.isFinite() || it <= 0f }) return null
+        val matrix = FloatArray(9) { values[4 + it] }
+        if (matrix.any { !it.isFinite() }) return null
+        return CameraColor(wb, matrix)
     }
 
     /**
@@ -113,11 +156,14 @@ object RawDecoder {
     }
 
     private external fun nativeProbe(path: String): IntArray?
+    private external fun nativeColorInfo(path: String): FloatArray?
     private external fun nativeDecode(
         path: String,
         matAddr: Long,
         keepDepth16: Boolean,
-        halfSize: Boolean
+        halfSize: Boolean,
+        fixedExposure: Boolean,
+        linear: Boolean
     ): String?
     private external fun nativeWriteDng(
         path: String,

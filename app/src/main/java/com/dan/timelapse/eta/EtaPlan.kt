@@ -106,15 +106,72 @@ object EtaSpecs {
         )
     }
 
-    /** Folder scan / image batch / share materialisation. Units are items. */
+    /**
+     * Folder scan / image batch / share materialisation. Units are items.
+     *
+     * [phases] is the ordered set of passes the loader will report into the
+     * dialog (filter, index, probe). Planning them UP FRONT is what makes the
+     * dialog's bar monotonic: if each pass is only added when it starts, the
+     * predicted total grows mid-load and the percentage jumps backwards. The item
+     * count for each pass is estimated from [items] and replaced with the real
+     * count when that pass begins.
+     */
     fun loadMedia(
         signature: EtaSignature,
         items: Int,
         temperatureC: Int,
-        phase: EtaPhase = EtaPhase.LOAD
-    ): EtaJobSpec = EtaJobSpec(
-        signature = signature,
-        phases = listOf(EtaPhasePlan(phase, items.coerceAtLeast(1).toDouble())),
-        temperatureC = temperatureC
-    )
+        phase: EtaPhase = EtaPhase.LOAD,
+        phases: List<EtaPhase> = listOf(phase)
+    ): EtaJobSpec {
+        val baseline = items.coerceAtLeast(1)
+        // Preserve the caller's order and never plan the current pass twice.
+        val ordered = LinkedHashSet<EtaPhase>(phases.size + 1).apply {
+            addAll(phases)
+            add(phase)
+        }
+        return EtaJobSpec(
+            signature = signature,
+            phases = ordered.map { EtaPhasePlan(it, projectedLoadItems(it, baseline)) },
+            temperatureC = temperatureC
+        )
+    }
+
+    /**
+     * How many items a load pass will report, estimated from the count the loader
+     * announced first.
+     *
+     * The probe reports the header pass and then the baseline verify as ONE range:
+     * `probeLimit + verifyLimit` items. The probe reads at most [PROBE_LIMIT]
+     * headers and the verify decodes at most [VERIFY_LIMIT] frames; every other
+     * pass walks the whole input. These caps mirror ImagesFramesInput.
+     */
+    fun projectedLoadItems(phase: EtaPhase, baselineItems: Int): Double {
+        val baseline = baselineItems.coerceAtLeast(1)
+        return when (phase) {
+            EtaPhase.PROBE ->
+                (minOf(baseline, PROBE_LIMIT) + minOf(baseline, VERIFY_LIMIT)).toDouble()
+            else -> baseline.toDouble()
+        }
+    }
+
+    /** Header probes read at most this many files. Mirrors ImagesFramesInput. */
+    const val PROBE_LIMIT = 100
+
+    /** Baseline verification decodes at most this many frames. Mirrors ImagesFramesInput. */
+    const val VERIFY_LIMIT = 10
+
+    /**
+     * The passes each media-load path reports, in emission order.
+     *
+     * Held here rather than inline in the Activity so the dialog and the wiring
+     * test cannot drift apart. This matters: `EtaJob.updatePlanUnits` APPENDS an
+     * undeclared phase to the END of the plan, and `progressPercent` counts every
+     * earlier plan as complete — so a loader that reports a phase missing from its
+     * list jumps the bar straight to ~100%. `everyDeclaredLoadPathIsMonotonic`
+     * exercises these exact lists.
+     */
+    val FOLDER_LOAD_PHASES = listOf(EtaPhase.FILTER, EtaPhase.PROBE)
+    val IMAGE_SELECTION_LOAD_PHASES =
+        listOf(EtaPhase.INDEX, EtaPhase.FILTER, EtaPhase.PROBE)
+    val SHARED_IMAGE_LOAD_PHASES = listOf(EtaPhase.LOAD, EtaPhase.PROBE)
 }

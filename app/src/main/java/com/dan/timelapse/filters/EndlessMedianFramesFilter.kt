@@ -50,6 +50,8 @@ class EndlessMedianFramesFilter(
 
     // --- State for In-Memory ---
     private val allFrames = mutableListOf<Mat>()
+    private val allMasks = mutableListOf<Mat?>()
+    private var maskedMode = false
 
     // --- State for Tiling ---
     private val STRIP_HEIGHT = 64
@@ -77,6 +79,10 @@ class EndlessMedianFramesFilter(
     }
 
     override fun consume(index: Int, frame: Mat) {
+        consume(index, frame, null)
+    }
+
+    override fun consume(index: Int, frame: Mat, mask: Mat?) {
         if (width == 0) {
             width = frame.width()
             height = frame.height()
@@ -86,6 +92,7 @@ class EndlessMedianFramesFilter(
             reusableByteArray = ByteArray(frameSize)
             reusableByteBuffer = java.nio.ByteBuffer.allocateDirect(frameSize)
         }
+        if (mask != null && !mask.empty()) maskedMode = true
 
         frameCount++
 
@@ -99,8 +106,9 @@ class EndlessMedianFramesFilter(
 
         val totalMemoryNeeded = (allFrames.size + 1).toLong() * width * height * 3
         
-        if (totalMemoryNeeded < ramLimit) {
+        if (maskedMode || totalMemoryNeeded < ramLimit) {
             allFrames.add(frame.clone())
+            allMasks.add(mask?.clone())
         } else {
             // Memory pressure: start caching to disk if not already doing so
             if (rawChannel == null) {
@@ -125,7 +133,11 @@ class EndlessMedianFramesFilter(
         // If using tiling, don't deliver anything here - wait for stop() to do final processing
         if (rawChannel == null && allFrames.size == frameCount) {
             val output = Mat()
-            ImageTools.Companion.calculateMedianFrameNative(allFrames.map { it.nativeObj }.toLongArray(), output.nativeObj)
+            if (maskedMode) {
+                ImageTools.calculateMedianFrameMasked(allFrames, allMasks, output)
+            } else {
+                ImageTools.calculateMedianFrameNative(allFrames.map { it.nativeObj }.toLongArray(), output.nativeObj)
+            }
             next(index, output)
             output.release()
         }
@@ -252,6 +264,9 @@ class EndlessMedianFramesFilter(
         tempRawFile?.delete()
         allFrames.forEach { it.release() }
         allFrames.clear()
+        allMasks.forEach { it?.release() }
+        allMasks.clear()
+        maskedMode = false
     }
 
     fun reset() {
@@ -261,6 +276,9 @@ class EndlessMedianFramesFilter(
         tempRawFile = null
         allFrames.forEach { it.release() }
         allFrames.clear()
+        allMasks.forEach { it?.release() }
+        allMasks.clear()
+        maskedMode = false
         reusableByteArray = null
         reusableByteBuffer = null
         width = 0

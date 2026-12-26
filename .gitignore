@@ -34,6 +34,13 @@ local.properties
 # Machine-specific prompt dumps / session transcripts
 prompts_timelap_*.txt
 /full_code.txt
+/structure.txt
+/packages.txt
+/packages_now.txt
+/build_log.txt
+/zoom_debug_code.txt
+*.orig
+*.rej
 
 # Private Signing Keys
 keystore.config

@@ -63,6 +63,16 @@
         android:text="@string/effect_default_description"
         style="@style/TextAppearance.TimeLapse.Helper" />
 
+    <!-- What the Endless switch changes. Shown only for effects that have the
+         toggle enabled; "Endless" alone does not say "accumulate, do not slide". -->
+    <TextView
+        android:id="@+id/textEndlessHelper"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="@string/helper_endless"
+        style="@style/TextAppearance.TimeLapse.Helper"
+        android:visibility="gone" />
+
     <TextView
         android:id="@+id/textNoneEffectHelper"
         android:layout_width="match_parent"
@@ -73,6 +83,7 @@
 
     <!-- Intensity -->
     <LinearLayout
+        android:id="@+id/intensityHeader"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="14dp"
@@ -111,6 +122,127 @@
         android:text="@string/helper_intensity"
         style="@style/TextAppearance.TimeLapse.Helper" />
 
+    <!-- Shown instead of the slider for Super Resolution, which has no stacking
+         window: it fuses the selection into one image. -->
+    <TextView
+        android:id="@+id/textIntensityNote"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:text="@string/intensity_sr_note"
+        style="@style/TextAppearance.TimeLapse.Helper"
+        android:visibility="gone" />
+
+    <!-- Super Resolution output scale. This is a CEILING: the memory / frame-count
+         / phase-coverage policy can still pick lower, which the helper says. 1x is
+         a real choice (fuse without enlarging = noise and detail gain at native
+         size), so the ladder starts there rather than at 2x. -->
+    <LinearLayout
+        android:id="@+id/srScaleGroup"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="14dp"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/section_resolution"
+                android:textAppearance="@style/TextAppearance.TimeLapse.TrayTitle" />
+
+            <TextView
+                android:id="@+id/textSrScaleValue"
+                style="@style/Widget.TimeLapse.StatusChip"
+                android:text="@string/sr_scale_value_max"
+                android:textColor="?attr/colorOnPrimaryContainer"
+                android:backgroundTint="?attr/colorPrimaryContainer" />
+        </LinearLayout>
+
+        <com.google.android.material.slider.Slider
+            android:id="@+id/sliderSrScale"
+            style="@style/Widget.TimeLapse.Slider"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:stepSize="1"
+            android:value="4"
+            android:valueFrom="1"
+            android:valueTo="4" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/helper_sr_scale"
+            style="@style/TextAppearance.TimeLapse.Helper" />
+    </LinearLayout>
+
+    <!-- Star Stack sky brightness: the asinh stretch target for the sky median.
+         One slider; the default reproduces the tuned 14/255 background. -->
+    <LinearLayout
+        android:id="@+id/starSkyGroup"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="14dp"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/section_sky_brightness"
+                android:textAppearance="@style/TextAppearance.TimeLapse.TrayTitle" />
+
+            <TextView
+                android:id="@+id/textStarSkyValue"
+                style="@style/Widget.TimeLapse.StatusChip"
+                android:text="@string/star_sky_value_default"
+                android:textColor="?attr/colorOnPrimaryContainer"
+                android:backgroundTint="?attr/colorPrimaryContainer" />
+        </LinearLayout>
+
+        <com.google.android.material.slider.Slider
+            android:id="@+id/sliderStarSky"
+            style="@style/Widget.TimeLapse.Slider"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:stepSize="1"
+            android:value="30"
+            android:valueFrom="0"
+            android:valueTo="100" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/helper_star_sky"
+            style="@style/TextAppearance.TimeLapse.Helper" />
+    </LinearLayout>
+
+    <!-- Star Stack: the detected continuous runs. The default is the longest run;
+         tapping opens the run picker. -->
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/buttonStarRuns"
+        style="@style/Widget.TimeLapse.Button.Pill"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:minHeight="40dp"
+        android:text="@string/star_runs_auto"
+        android:visibility="gone" />
+
     <!-- Blend bias for the two weighted-average effects. Average, Median and
          Darken are unweighted by definition, so this row hides for them. -->
     <LinearLayout
@@ -137,6 +269,273 @@
             android:value="50"
             android:valueFrom="0"
             android:valueTo="100" />
+    </LinearLayout>
+
+    <!-- Clean Stack controls: existing engine options, default on/tuned. -->
+    <LinearLayout
+        android:id="@+id/cleanControlsGroup"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="14dp"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/section_clean_controls"
+            android:textAppearance="@style/TextAppearance.TimeLapse.TrayTitle" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchCleanGhost"
+            style="@style/Widget.TimeLapse.Switch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="@string/clean_ghost_reject" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchCleanMatchBrightness"
+            style="@style/Widget.TimeLapse.Switch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="@string/clean_match_brightness" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchCleanChroma"
+            style="@style/Widget.TimeLapse.Switch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="@string/clean_chroma_denoise" />
+
+        <TextView
+            android:id="@+id/textCleanDetailLabel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="@string/clean_detail_default"
+            android:textAppearance="@style/TextAppearance.TimeLapse.TrayLabel" />
+
+        <com.google.android.material.slider.Slider
+            android:id="@+id/sliderCleanDetail"
+            style="@style/Widget.TimeLapse.Slider"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:stepSize="5"
+            android:value="50"
+            android:valueFrom="0"
+            android:valueTo="100" />
+    </LinearLayout>
+
+    <!-- Star Stack stage toggles. -->
+    <LinearLayout
+        android:id="@+id/starControlsGroup"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="14dp"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/section_star_controls"
+            android:textAppearance="@style/TextAppearance.TimeLapse.TrayTitle" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchStarHotPixels"
+            style="@style/Widget.TimeLapse.Switch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="@string/star_hot_pixels" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchStarSkyglow"
+            style="@style/Widget.TimeLapse.Switch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="@string/star_skyglow" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchStarChroma"
+            style="@style/Widget.TimeLapse.Switch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="@string/star_chroma_denoise" />
+    </LinearLayout>
+
+    <!-- Super Resolution detail restoration toggle. -->
+    <LinearLayout
+        android:id="@+id/srDetailGroup"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchSrDetail"
+            style="@style/Widget.TimeLapse.Switch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="@string/sr_detail_enhance" />
+    </LinearLayout>
+
+    <!-- Light Trails alignment target: Off keeps raw max; Scene/Stars lock
+         the two-pass stabilization plan before stacking. -->
+    <LinearLayout
+        android:id="@+id/lightTrailsControlsGroup"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="14dp"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/section_light_trails_controls"
+            android:textAppearance="@style/TextAppearance.TimeLapse.TrayTitle" />
+
+        <com.google.android.material.button.MaterialButtonToggleGroup
+            android:id="@+id/lightTrailsAlignGroup"
+            android:layout_width="match_parent"
+            android:layout_height="44dp"
+            android:layout_marginTop="6dp"
+            android:background="@drawable/bg_mode_group"
+            app:selectionRequired="true"
+            app:singleSelection="true">
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnLightTrailsOff"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:text="@string/light_trails_align_off"
+                android:textAllCaps="false"
+                android:textSize="13sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnLightTrailsScene"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:text="@string/light_trails_align_scene"
+                android:textAllCaps="false"
+                android:textSize="13sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnLightTrailsStars"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:text="@string/light_trails_align_stars"
+                android:textAllCaps="false"
+                android:textSize="13sp" />
+        </com.google.android.material.button.MaterialButtonToggleGroup>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="@string/helper_light_trails_align"
+            style="@style/TextAppearance.TimeLapse.HelperSmall" />
+    </LinearLayout>
+
+    <!-- HDR bracket alignment: lock handheld brackets to the first frame before
+         MergeMertens sees them (tripod brackets snap to identity). -->
+    <LinearLayout
+        android:id="@+id/hdrControlsGroup"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="14dp"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/section_hdr_controls"
+            android:textAppearance="@style/TextAppearance.TimeLapse.TrayTitle" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchHdrAlign"
+            style="@style/Widget.TimeLapse.Switch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="@string/hdr_align_bracket" />
+    </LinearLayout>
+
+    <!-- Motion Extract options (windowed and endless). -->
+    <LinearLayout
+        android:id="@+id/motionControlsGroup"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="14dp"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/section_motion_controls"
+            android:textAppearance="@style/TextAppearance.TimeLapse.TrayTitle" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchMotionAlign"
+            style="@style/Widget.TimeLapse.Switch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="@string/motion_align_frames" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/helper_motion_align"
+            style="@style/TextAppearance.TimeLapse.HelperSmall" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchMotionAbsolute"
+            style="@style/Widget.TimeLapse.Switch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="@string/motion_absolute" />
+
+        <TextView
+            android:id="@+id/textMotionGainLabel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="@string/motion_gain_default"
+            android:textAppearance="@style/TextAppearance.TimeLapse.TrayLabel" />
+
+        <com.google.android.material.slider.Slider
+            android:id="@+id/sliderMotionGain"
+            style="@style/Widget.TimeLapse.Slider"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:stepSize="1"
+            android:value="1"
+            android:valueFrom="1"
+            android:valueTo="4" />
     </LinearLayout>
 
     <!-- Helper text -->
